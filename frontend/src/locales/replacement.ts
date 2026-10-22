@@ -23,7 +23,7 @@ export const replacementEnglish = {
       missing_new_vocal: 'Prepare or render a new vocal to compare it.', insufficient_active_audio: 'Too little amplitude-active audio supports a comparison.', insufficient_bands: 'Too few spectral bands have usable evidence.', bandwidth_unavailable: 'The recording does not support these bands.', timeline_unmapped: 'The new vocal has not been fitted to the backing timeline.', no_variable_signal: 'The signal does not vary enough for a correlation measurement.',
     },
   },
-  title: 'Voice replacement', intro: 'Keep the original backing, choose a vocal path, review the fit, then compare and save a new mix. Originals remain in your library.',
+  title: 'Voice replacement', intro: 'Keep the original backing, choose a vocal path, review the fit, then compare and save a new mix. Originals remain in your library. Using this tool does not give you the rights to the song or the voice. You need consent for the voice.',
   newPlan: 'New replacement', savedPlans: 'Saved replacement plans', choosePlan: 'Choose a saved plan', refresh: 'Reload saved progress',
   stepsLabel: 'Replacement steps', steps: { 1: 'Import', 2: 'New voice', 3: 'Fit & preview', 4: 'Mix & export' }, next: 'Continue',
   modes: { convert: { title: 'Convert the existing vocal', detail: 'Keep its performance and change its voice with a trained voice model.' }, prepared: { title: 'Use a prepared vocal', detail: 'Fit a separate vocal recording to the song. No trained voice is required.' }, hybrid: { title: 'Fit and convert', detail: 'Fit a prepared vocal, then change its voice with a trained model.' } },

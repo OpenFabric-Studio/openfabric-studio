@@ -1,5 +1,16 @@
 export const musicWorkspaceEn = {
   title: 'Music', intro: 'Each model has its own generator and saved tracks.',
+  makeSong: 'Make a song', makeBeat: 'Make a beat', moreTools: 'More music tools',
+  simpleTitle: 'What should it sound like?', simplePlaceholder: 'A happy disco song',
+  vocalsYes: 'With singing', vocalsNo: 'No singing',
+  length: 'How long?', lengths: { short: 'Short', medium: 'Medium', long: 'Long' },
+  makeIt: 'Make it', making: 'Making your song…', stop: 'Stop', makeAnother: 'Make another',
+  advanced: 'Advanced', simple: 'Simple',
+  changeSong: 'Change a song I already have',
+  changeSinger: 'Change the singer', underSong: 'Put my beat under a song', mixSongs: 'Mix two songs together',
+  notReady: 'This computer cannot make a song yet. Open Advanced or check model setup.',
+  usingModel: 'This uses the music model already on this computer.',
+  createSongs: 'Create songs', musicTools: 'Music tools', hideMenu: 'Hide menu', showMenu: 'Show menu',
   model: 'Music model', switchHint: 'Selecting ACE-Step or YuE starts it and stops the other music engine. The additional local generators start only when you generate; selecting cloud music leaves local engines running independently.',
   switching: 'Switching music engine…',
 }

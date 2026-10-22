@@ -143,38 +143,55 @@ it('requires explicit terms acceptance before adding a restricted model to the q
   vi.mocked(terms.acceptMusicTerms).mockResolvedValue({ ...before, allowed: true, revision: 1, requirements: before.requirements.map(row => ({ ...row, acknowledged: true })) })
   api.previewMusicQueue.mockImplementation(async (request: MusicQueuePreviewRequest) => preview(request))
   const { node } = await mount(); await compose(node)
-  expect(button(node, 'Add 1 variation to queue').disabled).toBe(true)
+  expect(button(node, 'Generate').disabled).toBe(true)
   const review = node.querySelector('section[aria-label="Publisher terms"] input')
   if (!(review instanceof HTMLInputElement)) throw new Error('Missing terms review')
   review.click(); await settle(); button(node, 'Accept reviewed terms').click(); await settle()
-  expect(button(node, 'Add 1 variation to queue').disabled).toBe(false)
+  expect(button(node, 'Generate').disabled).toBe(false)
   expect(api.enqueueMusicQueue).not.toHaveBeenCalled()
 })
 
-it('enqueues a verified immutable plan with one client key and leaves starting to the user', async () => {
+it('generates an idle queue by enqueuing one verified plan and starting it', async () => {
   api.previewMusicQueue.mockImplementation(async (request: MusicQueuePreviewRequest) => preview(request))
   api.enqueueMusicQueue.mockResolvedValue(snapshot([batch()], 2))
+  api.controlMusicQueue.mockResolvedValue(snapshot([batch('a'.repeat(32), 'running')], 3, 'running'))
   const { node } = await mount(); await compose(node)
-  expect(node.textContent).toContain('Current runtime reloads for each variation')
-  button(node, 'Add 1 variation to queue').click(); button(node, 'Add 1 variation to queue').click(); await settle()
+  expect(node.textContent).toContain('This starts now')
+  button(node, 'Generate').click(); button(node, 'Generate').click(); await settle()
   expect(api.enqueueMusicQueue).toHaveBeenCalledTimes(1)
   expect(api.enqueueMusicQueue).toHaveBeenCalledWith(expect.objectContaining({ revision: 1, submission_key: expect.any(String), preview_fingerprint: 'f'.repeat(64), brief: expect.objectContaining({ title: 'Evening', description: 'Warm piano' }) }), expect.any(AbortSignal))
+  expect(api.controlMusicQueue).toHaveBeenCalledExactlyOnceWith({ revision: 2, action: 'start' }, expect.any(AbortSignal))
   await input(node, 'title', 'Different idea'); await input(node, 'description', 'Loud brass')
   expect(node.querySelector('[data-queue-batch]')?.textContent).toContain('Evening')
   expect(node.querySelector('[data-queue-batch]')?.textContent).toContain('Warm piano')
+})
+
+it('adds a brief to an idle queue without starting older waiting work', async () => {
+  const older = batch('c'.repeat(32))
+  api.getMusicQueue.mockResolvedValue(snapshot([older], 4))
+  api.previewMusicQueue.mockImplementation(async (request: MusicQueuePreviewRequest) => preview(request))
+  const added = batch('e'.repeat(32))
+  api.enqueueMusicQueue.mockResolvedValue(snapshot([older, added], 5))
+  const { node } = await mount(); await compose(node)
+  expect(node.textContent).toContain('does not start the older items')
+  expect(node.textContent).not.toContain('This starts now')
+  button(node, 'Add 1 variation to queue').click(); await settle()
+  expect(api.enqueueMusicQueue).toHaveBeenCalledTimes(1)
   expect(api.controlMusicQueue).not.toHaveBeenCalled()
+  expect(button(node, 'Start queue').disabled).toBe(false)
 })
 
 it('keeps the same submission key after an ambiguous network failure and shows a safe error', async () => {
   api.previewMusicQueue.mockImplementation(async (request: MusicQueuePreviewRequest) => preview(request))
   api.enqueueMusicQueue.mockRejectedValueOnce(new Error('/private/token-secret')).mockResolvedValue(snapshot([batch()], 2))
+  api.controlMusicQueue.mockResolvedValue(snapshot([batch('a'.repeat(32), 'running')], 3, 'running'))
   const { node } = await mount(); await compose(node)
-  button(node, 'Add 1 variation to queue').click(); await settle()
+  button(node, 'Generate').click(); await settle()
   expect(node.textContent).not.toContain('token-secret')
   expect(node.querySelector('[role="alert"]')?.textContent).toContain('Could not update the queue')
   api.musicQueueCatalog.mockResolvedValueOnce({ ...catalog, engines: catalog.engines.map(value => ({ ...value })) })
   button(node, 'Refresh setup').click(); await settle(); await vi.advanceTimersByTimeAsync(350); await settle()
-  button(node, 'Add 1 variation to queue').click(); await settle()
+  button(node, 'Generate').click(); await settle()
   expect(api.enqueueMusicQueue.mock.calls[0]?.[0].submission_key).toBe(api.enqueueMusicQueue.mock.calls[1]?.[0].submission_key)
 })
 
@@ -184,7 +201,7 @@ it('ignores a late preview after the brief changes and blocks enqueue until the 
   const { node } = await mount(); await compose(node)
   await input(node, 'description', 'A newer brief')
   finish?.(preview()); await settle()
-  expect(button(node, 'Add 1 variation to queue').disabled).toBe(true)
+  expect(button(node, 'Generate').disabled).toBe(true)
   expect(api.enqueueMusicQueue).not.toHaveBeenCalled()
 })
 
@@ -365,7 +382,7 @@ it('shows selected-configuration readiness from the preview and prevents enqueue
   api.previewMusicQueue.mockResolvedValue({ ...plan, can_enqueue: false, models: [{ ...model, readiness: { ...model.readiness, ready: false, weights_ready: false, error_code: 'music_queue_weights_missing' } }] })
   const { node } = await mount(); await compose(node)
   expect(node.querySelector('aside')?.textContent).toContain('Model weights are missing')
-  expect(button(node, 'Add 1 variation to queue').disabled).toBe(true)
+  expect(button(node, 'Generate').disabled).toBe(true)
 })
 
 it('exposes exact adapted inputs in a keyboard-owned dialog and restores focus on Escape', async () => {
@@ -383,7 +400,7 @@ it('clears a pending enqueue on teardown without restarting observation or cance
   let finish: ((value: MusicQueueSnapshot) => void) | undefined
   api.previewMusicQueue.mockImplementation(async (request: MusicQueuePreviewRequest) => preview(request))
   api.enqueueMusicQueue.mockReturnValue(new Promise(resolve => { finish = resolve }))
-  const { node } = await mount(); await compose(node); button(node, 'Add 1 variation to queue').click(); await settle()
+  const { node } = await mount(); await compose(node); button(node, 'Generate').click(); await settle()
   const signal: unknown = api.enqueueMusicQueue.mock.calls[0]?.[1]
   app?.unmount(); app = undefined
   expect(signal instanceof AbortSignal && signal.aborted).toBe(true)
@@ -491,9 +508,9 @@ it('queues a reviewed retained reference and blocks an invalidated review withou
   button(node, 'Review fixture reference').click(); await settle()
   await vi.advanceTimersByTimeAsync(350); await settle()
   expect(api.previewMusicQueue).toHaveBeenLastCalledWith(expect.objectContaining({ selections: [expect.objectContaining({ conditioning })] }), expect.any(AbortSignal))
-  expect(button(node, 'Add 1 variation to queue').disabled).toBe(false)
+  expect(button(node, 'Generate').disabled).toBe(false)
   button(node, 'Invalidate reference').click(); await settle()
-  expect(button(node, 'Add 1 variation to queue').disabled).toBe(true)
+  expect(button(node, 'Generate').disabled).toBe(true)
   expect(api.enqueueMusicQueue).not.toHaveBeenCalled()
   await input(node, 'description', '')
   expect(node.querySelector('[data-reference]')).not.toBeNull()
@@ -501,7 +518,7 @@ it('queues a reviewed retained reference and blocks an invalidated review withou
   await input(node, 'description', 'A changed brief')
   await vi.advanceTimersByTimeAsync(350); await settle()
   expect(api.previewMusicQueue).toHaveBeenLastCalledWith(expect.objectContaining({ selections: [expect.objectContaining({ conditioning })] }), expect.any(AbortSignal))
-  expect(button(node, 'Add 1 variation to queue').disabled).toBe(true)
+  expect(button(node, 'Generate').disabled).toBe(true)
 })
 
 it('opens a beat handoff for review without automatically accepting storage or enqueuing', async () => {
@@ -512,7 +529,7 @@ it('opens a beat handoff for review without automatically accepting storage or e
   expect(node.textContent).toContain('My authored beat')
   await input(node, 'description', 'Warm piano')
   await vi.advanceTimersByTimeAsync(350); await settle()
-  expect(button(node, 'Add 1 variation to queue').disabled).toBe(true)
+  expect(button(node, 'Generate').disabled).toBe(true)
   expect(api.enqueueMusicQueue).not.toHaveBeenCalled(); expect(api.controlMusicQueue).not.toHaveBeenCalled()
 })
 
@@ -525,6 +542,6 @@ it('opens the source task setup even when ordinary ACE weights are missing witho
   expect(node.textContent).toContain('Prepare ACE-Step Base')
   expect(node.querySelector('a[href="/settings#module-ace_step"]')?.textContent).toBeTruthy()
   expect(node.textContent).toContain('Open automatic ACE-Step runtime setup or repair')
-  expect(button(node, 'Add 1 variation to queue').disabled).toBe(true)
+  expect(button(node, 'Generate').disabled).toBe(true)
   expect(api.enqueueMusicQueue).not.toHaveBeenCalled()
 })

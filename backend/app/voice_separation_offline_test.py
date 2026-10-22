@@ -46,6 +46,23 @@ class OfflineDemucsTests(unittest.TestCase):
             with self.assertRaises(separation.VoiceSeparationError):
                 ready.command(self.root / 'source.wav', self.root / 'retry')
 
+    def test_managed_venv_package_is_ready_when_the_checkpoint_is_present(self) -> None:
+        for name in ('pretrained.py', 'repo.py', 'separate.py'):
+            (self.engine / 'demucs' / name).unlink()
+        package = self.engine / '.venv/lib/python3.12/site-packages/demucs/remote'
+        package.mkdir(parents=True)
+        root = package.parent
+        (root / 'pretrained.py').write_text('def get_model(name, repo=None):\n pass\n')
+        (root / 'repo.py').write_text('class LocalRepo: pass\n')
+        (root / 'separate.py').write_text('def main(): pass\n')
+        (package / 'htdemucs.yaml').write_text("models: ['955717e8']\n")
+        content = b'fixture weights'
+        checksum = hashlib.sha256(content).hexdigest()
+        with patch.object(separation, '_DEMUCS_MODELS', {'fast': ('htdemucs', (('955717e8', checksum),))}):
+            (self.cache / f'955717e8-{checksum[:8]}.th').write_bytes(content)
+            ready = separation.offline_demucs('fast', engine=self.engine, checkpoints=self.cache)
+            self.assertTrue(ready.python.is_file())
+
     def test_symbolic_checkpoint_escape_is_not_offered(self) -> None:
         outside = self.root / 'outside.th'
         outside.write_bytes(b'fixture')

@@ -29,7 +29,7 @@ BeatErrorCode = Literal['beat_pattern_invalid', 'beat_render_limit', 'beat_swing
     'beat_sample_changed', 'beat_instrument_missing', 'beat_midi_channels_exhausted', 'beat_midi_percussion_overlap',
     'beat_not_found', 'beat_job_not_found', 'beat_revision_conflict', 'beat_submission_conflict', 'beat_queue_full',
     'beat_disk_full', 'beat_worker_failed', 'beat_cleanup_failed', 'beat_save_failed', 'beat_storage_unavailable',
-    'beat_kit_invalid', 'beat_cancelled', 'beat_interrupted']
+    'beat_kit_invalid', 'beat_cancelled', 'beat_interrupted', 'beat_render_busy', 'beat_render_in_use']
 BeatWarning = Literal['beat_event_clamped', 'beat_midi_timing_quantized', 'beat_midi_approximation',
     'beat_midi_generic_sounds', 'beat_midi_percussion_retrigger']
 _json = TypeAdapter(JsonObject)
@@ -345,6 +345,21 @@ class BeatCreateRequest(BeatContract):
     document: BeatDocument | None = None
 
 
+class BeatEasyRequest(BeatContract):
+    title: str = Field(default='Beat', min_length=1, max_length=120, pattern=r'\S')
+    bpm: float = Field(default=120, ge=20, le=300)
+    seed: int = Field(default=4471, ge=0, le=2147483647)
+    count: int = Field(default=4, ge=1, le=10)
+    bars: int = Field(default=8, ge=1, le=64)
+    swing: float = Field(default=0.5, ge=0.5, le=0.75)
+    style: Literal['drums', 'hiphop', 'rnb', 'pop', 'rock', 'house', 'disco', 'techno', 'reggae', 'latin'] = 'drums'
+    region: Literal['china', 'japan', 'korea', 'indonesia', 'india', 'thailand'] | None = None
+
+
+class BeatEasyResponse(BeatContract):
+    documents: list[BeatDocumentSummary] = Field(min_length=1, max_length=10)
+
+
 class BeatUpdateRequest(BeatContract):
     expected_revision: BeatRevision
     document: BeatDocument
@@ -395,6 +410,11 @@ class BeatRevisions(BeatContract):
 class BeatArchiveResponse(BeatContract):
     beat_id: BeatId
     archived: bool = True
+
+
+class BeatRemoval(BeatContract):
+    beat_id: BeatId
+    removed: Literal[True] = True
 
 
 class BeatKitInfo(BeatContract):
@@ -487,6 +507,11 @@ class BeatJobs(BeatContract):
     jobs: list[BeatJob] = Field(max_length=1000)
 
 
-BEAT_CLIENT_MODELS.extend([BeatCreateRequest, BeatUpdateRequest, BeatRestoreRequest, BeatVariationRequest,
-    BeatHumanizeRequest, BeatDocuments, BeatRevisions, BeatArchiveResponse, BeatKits, BeatJobRequest,
-    BeatJob, BeatJobs, BeatStoragePreview, BeatRenderManifest])
+class BeatRenderRemoval(BeatContract):
+    render_id: BeatId
+    removed: Literal[True] = True
+
+
+BEAT_CLIENT_MODELS.extend([BeatCreateRequest, BeatEasyRequest, BeatEasyResponse, BeatUpdateRequest, BeatRestoreRequest, BeatVariationRequest,
+    BeatHumanizeRequest, BeatDocuments, BeatRevisions, BeatArchiveResponse, BeatRemoval, BeatKits, BeatJobRequest,
+    BeatJob, BeatJobs, BeatRenderRemoval, BeatStoragePreview, BeatRenderManifest])

@@ -2,7 +2,10 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import BeatPresetBrowser from './BeatPresetBrowser.vue'
+import PaginationBar from '../../components/shared/PaginationBar.vue'
+import ProgressBar from '../../components/shared/ProgressBar.vue'
 import SpeechAudioPreview from '../voice/SpeechAudioPreview.vue'
+import { usePagination } from '../../composables/usePagination'
 import { pendingAceSongSource, pendingMusicConditioning } from '../../composables/generationDrafts'
 import * as api from '../../api/beats'
 import { beatArtifactUrl } from '../../api/beats'
@@ -12,7 +15,46 @@ import type { BeatDocument, BeatDocumentSummary, BeatJob, BeatJobRequest, BeatKi
 
 const props = defineProps<{ beatId?: string; revision?: string }>()
 const { t } = useI18n()
+type BeatMode = 'easy' | 'advanced'
+function storedMode(): BeatMode {
+  try { const value = localStorage.getItem('openfabric-beat-mode'); if (value === 'easy' || value === 'advanced') return value } catch { /* The page still opens in Easy. */ }
+  return 'easy'
+}
+function storedCompact(): boolean {
+  try { const value = localStorage.getItem('openfabric-beat-library-compact'); if (value === '0') return false; if (value === '1') return true } catch { /* Compact is the default. */ }
+  return true
+}
+const mode = ref<BeatMode>(storedMode()), libraryCompact = ref(storedCompact()), libraryQuery = ref('')
+const easyTempos = ['slow', 'medium', 'fast'] as const, easyFeels = ['straight', 'swing'] as const
+const easyStyles = ['hiphop', 'rnb', 'pop', 'rock', 'house', 'disco', 'techno', 'reggae', 'latin', 'drums'] as const
+const easyTempoBpm: Record<(typeof easyStyles)[number], Record<(typeof easyTempos)[number], number>> = {
+  hiphop: { slow: 84, medium: 93, fast: 104 }, rnb: { slow: 70, medium: 84, fast: 98 },
+  pop: { slow: 100, medium: 118, fast: 128 }, rock: { slow: 96, medium: 124, fast: 148 },
+  house: { slow: 118, medium: 124, fast: 130 }, disco: { slow: 108, medium: 118, fast: 126 },
+  techno: { slow: 126, medium: 132, fast: 140 }, reggae: { slow: 72, medium: 84, fast: 96 },
+  latin: { slow: 100, medium: 116, fast: 132 }, drums: { slow: 90, medium: 112, fast: 132 },
+}
+const easyLengths = [4, 8, 16, 32] as const
+const easyRegions = ['china', 'japan', 'korea', 'indonesia', 'india', 'thailand'] as const
+const easyName = ref(''), easyTempo = ref<(typeof easyTempos)[number]>('medium'), easyFeel = ref<(typeof easyFeels)[number]>('swing'), easyStyle = ref<(typeof easyStyles)[number]>('hiphop'), easyRegion = ref<'' | (typeof easyRegions)[number]>(''), easyCount = ref(4), easyBars = ref<(typeof easyLengths)[number]>(8)
+const easySeconds = computed(() => Math.round(easyBars.value * 4 * 60 / easyTempoBpm[easyStyle.value][easyTempo.value]))
+function chooseStyle(value: (typeof easyStyles)[number]) {
+  easyStyle.value = value
+  easyFeel.value = value === 'house' || value === 'disco' || value === 'techno' || value === 'rock' || value === 'pop' || value === 'drums' ? 'straight' : 'swing'
+}
+function onStyleChange(event: Event) {
+  const value = event.target instanceof HTMLSelectElement ? easyStyles.find(item => item === event.target.value) : undefined
+  if (value) chooseStyle(value)
+}
+const batch = ref<BeatDocumentSummary[] | null>(null)
 const documents = ref<BeatDocumentSummary[]>([]), kits = ref<BeatKitInfo[]>([]), jobs = ref<BeatJob[]>([]), revisions = ref<BeatRevisionInfo[]>([])
+const visibleBeats = computed(() => {
+  const query = libraryQuery.value.trim().toLocaleLowerCase()
+  return documents.value.filter(item => !query || item.title.toLocaleLowerCase().includes(query))
+})
+const { pageItems, barProps, setPage, setPageSize, resetPage } = usePagination(() => visibleBeats.value)
+function rendersFor(id: string): BeatJob[] { return jobs.value.filter(job => job.beat_id === id) }
+const orphanRenders = computed(() => jobs.value.filter(job => !documents.value.some(item => item.id === job.beat_id)))
 const saved = ref<BeatDocument | null>(null), draft = ref<BeatDocument | null>(null)
 const pinned = ref<BeatDocument | null>(null), editorProjects = ref<Record<string, number>>({})
 const referenceJob = ref<string | null>(null)
@@ -40,9 +82,13 @@ const revisionMatches = computed(() => !!renderRequest.value && !dirty.value && 
 function copy(value: BeatDocument): BeatDocument { return parseBeatDocument(JSON.parse(JSON.stringify(value))) }
 function storageKey(id: string) { return `openfabric-beat-draft:${id}` }
 function shortSize(value: number | null | undefined) { return value == null ? t('beats.unknown') : `${(value / 1024 ** 2).toLocaleString(undefined, { maximumFractionDigits: 1 })} MiB` }
-function activeJob(job: BeatJob) { return ['queued', 'running', 'cancelling', 'saving'].includes(job.status) }
+function activeJob(job: BeatJob) { return !job.error_code && ['queued', 'running', 'cancelling', 'saving'].includes(job.status) }
+function jobStatus(job: BeatJob) { return t(job.error_code === 'beat_save_failed' ? 'beats.statuses.failed' : `beats.statuses.${job.status}`) }
 function fileUrl(job: BeatJob, kind: 'mix') { const artifact = job.manifest?.artifacts.find(item => item.kind === kind); return artifact ? api.beatArtifactUrl(job.id, artifact.id) : undefined }
-function safeError(reason: unknown, fallback: string) { return reason instanceof ApiError && reason.message === 'beat_revision_conflict' ? t('beats.conflict') : t(fallback) }
+function safeError(reason: unknown, fallback: string) {
+  if (reason instanceof ApiError && (reason.message === 'beat_render_busy' || reason.message === 'beat_render_in_use')) return t(`beats.errors.${reason.message}`)
+  return reason instanceof ApiError && reason.message === 'beat_revision_conflict' ? t('beats.conflict') : t(fallback)
+}
 function setDocument(value: BeatDocument, recover = false) {
   let raw: string | null = null
   try { if (recover) raw = localStorage.getItem(storageKey(value.id)) } catch { /* Saved revisions remain available without browser storage. */ }
@@ -75,12 +121,12 @@ async function load(id?: string, requestedRevision?: string) {
   const { token, signal } = begin(); loading.value = true
   stopPolling()
   try {
-    const [listed, available] = await Promise.all([api.listBeats(signal), api.listBeatKits(signal)])
+    const [listed, available, history] = await Promise.all([api.listBeats(signal), api.listBeatKits(signal), api.listBeatRenders(signal)])
     if (!current(token)) return
-    documents.value = listed.documents; kits.value = available.kits
+    documents.value = listed.documents; kits.value = available.kits; jobs.value = history.jobs
     const selected = id ?? listed.documents[0]?.id
     if (selected) {
-      const [value, history, versions] = await Promise.all([api.getBeat(selected, signal), api.listBeatJobs(selected, signal), api.listBeatRevisions(selected, signal)])
+      const [value, versions] = await Promise.all([api.getBeat(selected, signal), api.listBeatRevisions(selected, signal)])
       if (!current(token)) return
       let requested: BeatDocument | null = null
       if (requestedRevision !== undefined) {
@@ -88,8 +134,8 @@ async function load(id?: string, requestedRevision?: string) {
         requested = await api.getBeatRevision(selected, Number(requestedRevision), signal)
         if (!current(token)) return
       }
-      setDocument(value, true); pinned.value = requested; jobs.value = history.jobs; revisions.value = versions.revisions
-    } else { saved.value = null; draft.value = null; jobs.value = []; revisions.value = [] }
+      setDocument(value, true); pinned.value = requested; revisions.value = versions.revisions
+    } else { saved.value = null; draft.value = null; revisions.value = [] }
   } catch (reason: unknown) { if (current(token)) error.value = safeError(reason, 'beats.loadFailed') }
   finally { finish(token); if (current(token)) schedulePolling() }
 }
@@ -103,7 +149,7 @@ async function newBeat() {
     if (!current(token)) return
     documents.value = listed.documents; const history = await api.listBeatRevisions(value.id, signal)
     if (!current(token)) return
-    jobs.value = []; revisions.value = history.revisions
+    revisions.value = history.revisions
   } catch (reason: unknown) { if (current(token)) error.value = safeError(reason, 'beats.saveFailed') }
   finally { finish(token) }
 }
@@ -113,7 +159,7 @@ async function createPreset(document: BeatDocument) {
   try {
     const value = await api.createBeat({ document }, signal)
     if (!current(token)) return
-    setDocument(value); jobs.value = []
+    setDocument(value)
     const [listed, history] = await Promise.all([api.listBeats(signal), api.listBeatRevisions(value.id, signal)])
     if (!current(token)) return
     documents.value = listed.documents; revisions.value = history.revisions
@@ -183,15 +229,8 @@ function toggleHumanize(lane: string, event: Event) {
   humanizeLanes.value = event.target.checked ? [...new Set([...humanizeLanes.value, lane])] : humanizeLanes.value.filter(item => item !== lane)
 }
 async function archive() {
-  if (busy.value || dirty.value || !saved.value) return
-  const value = saved.value, { token, signal } = begin()
-  let archived = false
-  try {
-    await api.archiveBeat(value.id, value.revision, signal)
-    if (current(token)) { saved.value = null; draft.value = null; pinned.value = null; archived = true }
-  } catch (reason: unknown) { if (current(token)) error.value = safeError(reason, 'beats.saveFailed') }
-  finally { finish(token) }
-  if (archived && current(token)) void load()
+  if (!saved.value) return
+  await removeListed({ id: saved.value.id, revision: saved.value.revision, title: saved.value.title, bpm: saved.value.bpm, updated_at: '' })
 }
 function step(lane: BeatLane, index: number): BeatStep | undefined { return lane.steps?.find(value => value.index === index) }
 function toggleStep(lane: BeatLane, index: number, inspect = false) {
@@ -245,7 +284,80 @@ function selectKit(event: Event) {
   const found = kits.value.find(value => value.manifest.kit_id === selected)
   if (found) { draft.value.kit_id = found.manifest.kit_id; draft.value.kit_manifest_sha256 = found.sha256 }
 }
-function selectBeat(event: Event) { if (event.target instanceof HTMLSelectElement) void load(event.target.value) }
+function setMode(value: BeatMode) {
+  mode.value = value
+  try { localStorage.setItem('openfabric-beat-mode', value) } catch { /* This choice lasts for the current visit. */ }
+}
+function toggleLibrary() {
+  libraryCompact.value = !libraryCompact.value
+  try { localStorage.setItem('openfabric-beat-library-compact', libraryCompact.value ? '1' : '0') } catch { /* The list stays in the chosen density for this visit. */ }
+}
+function openBeat(id: string) {
+  if (dirty.value) { notice.value = t('beats.unsaved'); return }
+  void load(id)
+}
+async function removeListed(item: BeatDocumentSummary) {
+  if (busy.value || (saved.value?.id === item.id && dirty.value)) {
+    if (saved.value?.id === item.id && dirty.value) notice.value = t('beats.unsaved')
+    return
+  }
+  const open = saved.value?.id === item.id
+  const { token, signal } = begin()
+  let removed = false
+  try {
+    await api.removeBeat(item.id, item.revision, signal)
+    if (!current(token)) return
+    removed = true
+    documents.value = documents.value.filter(entry => entry.id !== item.id)
+    jobs.value = jobs.value.filter(job => job.beat_id !== item.id)
+    batch.value = batch.value?.filter(entry => entry.id !== item.id) ?? null
+    try { localStorage.removeItem(storageKey(item.id)) } catch { /* The saved copy is already gone. */ }
+    if (open) { saved.value = null; draft.value = null; pinned.value = null; revisions.value = [] }
+    notice.value = t('beats.removed')
+  } catch (reason: unknown) { if (current(token)) error.value = safeError(reason, 'beats.saveFailed') }
+  finally { finish(token) }
+  if (removed && open && current(token)) void load()
+}
+async function createEasy() {
+  if (busy.value || !Number.isInteger(easyCount.value) || easyCount.value < 1 || easyCount.value > 10) return
+  const keepDraft = dirty.value
+  const { token, signal } = begin()
+  try {
+    const result = await api.createEasyBeats({ title: easyName.value.trim() || t('beats.easy.defaultName'), bpm: easyTempoBpm[easyStyle.value][easyTempo.value], seed: Math.floor(Math.random() * 2147483647), count: easyCount.value, bars: easyBars.value, style: easyStyle.value, swing: easyFeel.value === 'swing' ? 0.62 : 0.5, ...(easyRegion.value ? { region: easyRegion.value } : {}) }, signal)
+    if (!current(token)) return
+    batch.value = result.documents; resetPage()
+    notice.value = t(keepDraft ? 'beats.easy.keptDraft' : 'beats.easy.created', { count: result.documents.length })
+    const listed = await api.listBeats(signal)
+    if (!current(token)) return
+    documents.value = listed.documents
+    const first = result.documents[0]
+    if (!first || keepDraft) return
+    const [value, history, versions] = await Promise.all([api.getBeat(first.id, signal), api.listBeatRenders(signal), api.listBeatRevisions(first.id, signal)])
+    if (!current(token)) return
+    setDocument(value, true); jobs.value = history.jobs; revisions.value = versions.revisions
+  } catch (reason: unknown) { if (current(token)) error.value = safeError(reason, 'beats.saveFailed') }
+  finally { finish(token) }
+}
+async function renderBatch() {
+  const items = batch.value
+  if (!items?.length || busy.value) return
+  const { token, signal } = begin()
+  let started = 0
+  try {
+    for (const item of items) {
+      const request: BeatJobRequest = { beat_id: item.id, expected_revision: item.revision, mode: 'full', preview_pattern_id: null, submission_key: crypto.randomUUID().replaceAll('-', ''), midi_approximation: false }
+      const space = await api.previewBeatStorage(item.id, request, signal)
+      if (!current(token)) return
+      if (!space.can_start) { error.value = t('beats.diskUnavailable'); break }
+      const job = await api.renderBeat(item.id, request, signal)
+      if (!current(token)) return
+      started += 1
+      jobs.value = [job, ...jobs.value.filter(existing => existing.id !== job.id)]
+    }
+    if (current(token)) { notice.value = t('beats.easy.rendering', { started, count: items.length }); schedulePolling() }
+  } catch (reason: unknown) { if (current(token)) error.value = safeError(reason, 'beats.renderFailed') }
+  finally { finish(token) }
+}
 async function reviewRender(mode: BeatJobRequest['mode']) {
   if (busy.value || dirty.value || !saved.value || !pattern.value || !kit.value) return
   const request: BeatJobRequest = { beat_id: saved.value.id, expected_revision: saved.value.revision, mode, preview_pattern_id: mode === 'preview' ? pattern.value.id : null, submission_key: crypto.randomUUID().replaceAll('-', ''), midi_approximation: approximate.value }
@@ -272,13 +384,11 @@ async function startRender() {
 function stopPolling() { readGeneration++; polling?.abort(); polling = null; if (timer) clearTimeout(timer); timer = null }
 function schedulePolling() { if (alive && jobs.value.some(activeJob) && !timer) timer = setTimeout(() => { timer = null; void refreshJobs() }, 1500) }
 async function refreshJobs() {
-  const beatId = saved.value?.id
-  if (!beatId) return
   const token = ++readGeneration
   polling?.abort(); const request = new AbortController(); polling = request
   try {
-    const result = await api.listBeatJobs(beatId, request.signal)
-    if (!alive || token !== readGeneration || saved.value?.id !== beatId) return
+    const result = await api.listBeatRenders(request.signal)
+    if (!alive || token !== readGeneration) return
     jobs.value = result.jobs
   } catch { if (alive && token === readGeneration) error.value = t('beats.loadFailed') }
   finally { if (alive && token === readGeneration) { polling = null; schedulePolling() } }
@@ -291,6 +401,21 @@ async function jobAction(job: BeatJob, action: 'cancel' | 'save') {
     if (!current(token)) return
     jobs.value = jobs.value.map(item => item.id === job.id ? result : item); schedulePolling()
   } catch { if (current(token)) error.value = t('beats.renderFailed') }
+  finally { finish(token) }
+}
+function renderPercent(job: BeatJob): number | null {
+  if (job.total_frames == null || job.progress_frames == null || job.total_frames <= 0) return null
+  return Math.round(100 * job.progress_frames / job.total_frames)
+}
+function beatTitle(job: BeatJob): string { return documents.value.find(item => item.id === job.beat_id)?.title ?? t('beats.revision', { revision: job.beat_revision }) }
+async function removeRender(job: BeatJob) {
+  if (busy.value || activeJob(job)) return
+  const { token, signal } = begin()
+  try {
+    await api.removeBeatRender(job.id, signal)
+    if (!current(token)) return
+    jobs.value = jobs.value.filter(item => item.id !== job.id)
+  } catch (reason: unknown) { if (current(token)) error.value = safeError(reason, 'beats.renderFailed') }
   finally { finish(token) }
 }
 function elapsed(job: BeatJob): number { return Math.max(0, Math.round(((job.finished_at ? Date.parse(job.finished_at) : now.value) - Date.parse(job.started_at ?? job.created_at)) / 1000)) }
@@ -310,14 +435,71 @@ onBeforeUnmount(() => { alive = false; generation++; controller?.abort(); stopPo
 
 <template>
   <div class="min-w-0 space-y-5" :aria-busy="busy">
-    <div class="flex flex-wrap items-start justify-between gap-3"><div><h2 class="text-xl font-semibold">{{ t('beats.title') }}</h2><p class="mt-2 max-w-3xl text-sm text-text-dim">{{ t('beats.intro') }}</p></div><button type="button" class="beat-button" :disabled="busy || dirty" @click="newBeat">{{ t('beats.new') }}</button></div>
+    <div class="flex flex-wrap items-start justify-between gap-3"><div><h2 class="text-xl font-semibold">{{ t('beats.title') }}</h2><p class="mt-2 max-w-3xl text-sm text-text-dim">{{ mode === 'easy' ? t('beats.easy.intro') : t('beats.intro') }}</p></div><div class="flex flex-wrap gap-2" role="group" :aria-label="t('beats.modeHint')"><button type="button" class="beat-button" :aria-pressed="mode === 'easy'" :class="mode === 'easy' ? 'border-accent2 bg-accent1/15' : ''" @click="setMode('easy')">{{ t('beats.easyMode') }}</button><button type="button" class="beat-button" :aria-pressed="mode === 'advanced'" :class="mode === 'advanced' ? 'border-accent2 bg-accent1/15' : ''" @click="setMode('advanced')">{{ t('beats.advancedMode') }}</button></div></div>
     <p v-if="loading" role="status">{{ t('beats.loading') }}</p><p v-else-if="busy" role="status" class="text-sm text-text-dim">{{ t('beats.busy') }}</p>
     <p v-if="error" role="alert" class="text-sm text-status-failed">{{ error }}</p><p v-if="notice" role="status" class="text-sm text-accent2">{{ notice }}</p>
-    <BeatPresetBrowser :disabled="busy || dirty" @candidate="createPreset" />
-    <label class="beat-label"><span>{{ t('beats.library') }}</span><select class="beat-input" :value="saved?.id ?? ''" :disabled="busy || dirty" @change="selectBeat"><option v-if="!documents.length" value="">{{ t('beats.new') }}</option><option v-for="item in documents" :key="item.id" :value="item.id">{{ item.title }} · {{ t('beats.revision', { revision: item.revision }) }}</option></select></label>
+    <BeatPresetBrowser v-if="mode === 'advanced'" :disabled="busy || dirty" @candidate="createPreset" />
+    <section v-if="mode === 'easy'" class="space-y-4 rounded-xl border border-border bg-panel p-4">
+      <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+        <label class="beat-label"><span>{{ t('beats.easy.name') }}</span><input v-model="easyName" class="beat-input" maxlength="120" :placeholder="t('beats.easy.defaultName')" :disabled="busy"></label>
+        <div class="beat-label"><span>{{ t('beats.easy.tempo') }}</span><div class="flex flex-wrap gap-2" role="group" :aria-label="t('beats.easy.tempo')"><button v-for="value in easyTempos" :key="value" type="button" class="beat-button" :aria-pressed="easyTempo === value" :class="easyTempo === value ? 'border-accent2 bg-accent1/25 text-text' : ''" @click="easyTempo = value">{{ t(`beats.easy.tempos.${value}`) }}</button></div></div>
+        <label class="beat-label"><span>{{ t('beats.easy.style') }}</span><select class="beat-input" :value="easyStyle" @change="onStyleChange"><option v-for="value in easyStyles" :key="value" :value="value">{{ t(`beats.easy.styles.${value}`) }}</option></select></label>
+        <div class="beat-label"><span>{{ t('beats.easy.feel') }}</span><div class="flex flex-wrap gap-2" role="group" :aria-label="t('beats.easy.feel')"><button v-for="value in easyFeels" :key="value" type="button" class="beat-button" :aria-pressed="easyFeel === value" :class="easyFeel === value ? 'border-accent2 bg-accent1/25 text-text' : ''" @click="easyFeel = value">{{ t(`beats.easy.feels.${value}`) }}</button></div></div>
+        <div class="beat-label"><span>{{ t('beats.easy.length') }}</span><div class="flex flex-wrap gap-2" role="group" :aria-label="t('beats.easy.length')"><button v-for="value in easyLengths" :key="value" type="button" class="beat-button" :aria-pressed="easyBars === value" :class="easyBars === value ? 'border-accent2 bg-accent1/25 text-text' : ''" @click="easyBars = value">{{ t('beats.easy.lengthOption', { bars: value }) }}</button></div><span class="text-xs text-text-dim">{{ t('beats.easy.lengthHint', { seconds: easySeconds }) }}</span></div>
+        <label class="beat-label"><span>{{ t('beats.easy.region') }}</span><select v-model="easyRegion" class="beat-input"><option value="">{{ t('beats.easy.starter') }}</option><option v-for="value in easyRegions" :key="value" :value="value">{{ t(`beatPresets.regions.${value}`) }}</option></select></label>
+        <label class="beat-label"><span>{{ t('beats.easy.count') }}</span><input v-model.number="easyCount" type="number" min="1" max="10" step="1" class="beat-input"></label>
+      </div>
+      <p class="text-xs text-text-dim">{{ t('beats.easy.nameHint') }}</p>
+      <p class="text-xs text-text-dim">{{ t('beats.easy.starterSounds') }}</p>
+      <div class="flex flex-wrap gap-2"><button type="button" class="beat-button border-accent2 bg-accent1/20 text-text" :disabled="busy || easyCount < 1 || easyCount > 10" @click="createEasy">{{ t('beats.easy.generate') }}</button><button v-if="batch?.length" type="button" class="beat-button" :disabled="busy" @click="renderBatch">{{ t('beats.easy.render') }}</button></div>
+    </section>
+    <section class="space-y-2" :aria-label="t('beats.library')">
+      <div class="flex flex-wrap items-center gap-2"><h3 class="font-semibold">{{ t('beats.library') }}</h3><span class="text-xs text-text-dim">{{ t('beats.libraryCount', { count: visibleBeats.length }) }} · {{ t('beats.renderCount', { count: jobs.length }) }}</span><label class="ml-auto min-w-40 flex-1 sm:max-w-xs"><span class="sr-only">{{ t('beats.librarySearch') }}</span><input v-model="libraryQuery" type="search" class="h-8 w-full rounded-md border border-border bg-panel-2 px-2 text-sm" :placeholder="t('beats.librarySearch')" @input="resetPage"></label><button type="button" class="beat-row" @click="refreshJobs">{{ t('beats.refresh') }}</button><button v-if="mode === 'advanced'" type="button" class="beat-row" :disabled="busy || dirty" @click="newBeat">{{ t('beats.new') }}</button><button type="button" class="beat-row" :aria-pressed="libraryCompact" @click="toggleLibrary">{{ libraryCompact ? t('beats.libraryComfortable') : t('beats.libraryCompact') }}</button></div>
+      <p v-if="jobs.some(activeJob)" class="text-xs text-text-dim">{{ t('beats.ongoing') }}</p>
+      <p v-if="!documents.length && !orphanRenders.length" class="text-sm text-text-dim">{{ t('beats.libraryEmpty') }}</p>
+      <p v-else-if="!visibleBeats.length && !orphanRenders.length" class="text-sm text-text-dim">{{ t('beats.libraryNone') }}</p>
+      <ul v-else class="divide-y divide-border overflow-hidden rounded-lg border border-border">
+        <li v-for="item in pageItems" :key="item.id" class="bg-panel px-2 py-1">
+          <div class="flex items-center gap-2" :class="libraryCompact ? 'min-h-9' : 'min-h-12'">
+            <button type="button" class="min-w-0 flex-1 truncate text-left text-sm" :class="saved?.id === item.id ? 'font-semibold text-accent2' : ''" :disabled="busy || saved?.id === item.id" @click="openBeat(item.id)">{{ item.title }}</button>
+            <span class="shrink-0 text-xs text-text-dim">{{ item.bpm }}</span>
+            <span v-if="!libraryCompact" class="hidden shrink-0 text-xs text-text-dim sm:inline">{{ t('beats.revision', { revision: item.revision }) }}</span>
+            <button type="button" class="beat-row" :disabled="busy || (saved?.id === item.id && dirty)" @click="removeListed(item)">{{ t('beats.libraryRemove') }}</button>
+          </div>
+          <div v-for="job in rendersFor(item.id)" :key="job.id" class="space-y-1 border-t border-border py-1 pl-3">
+            <div class="flex items-center gap-2 text-sm"><span class="shrink-0 text-xs text-text-dim">{{ jobStatus(job) }}</span><button v-if="job.error_code === 'beat_save_failed'" type="button" class="beat-row" :disabled="busy" @click="jobAction(job,'save')">{{ t('beats.retrySave') }}</button><button v-if="activeJob(job)" type="button" class="beat-row ml-auto" :disabled="busy" @click="jobAction(job,'cancel')">{{ t('beats.cancel') }}</button><button v-else type="button" class="beat-row ml-auto" :disabled="busy" @click="removeRender(job)">{{ t('beats.removeRender') }}</button></div>
+            <ProgressBar v-if="activeJob(job)" :value="renderPercent(job)" />
+            <p v-if="activeJob(job)" class="text-xs text-text-dim">{{ renderPercent(job) === null ? t('beats.renderWaiting') : t('beats.renderProgress', { percent: renderPercent(job) }) }} · {{ t('beats.elapsed', { seconds: elapsed(job) }) }}<template v-if="eta(job) !== null"> · {{ t('beats.eta', { seconds: eta(job) }) }}</template></p>
+            <p v-if="job.error_code" role="status" class="text-xs text-status-warning">{{ t(`beats.errors.${job.error_code}`) }}</p>
+            <SpeechAudioPreview v-if="fileUrl(job,'mix')" :src="fileUrl(job,'mix') ?? ''" :label="item.title" preload="none" />
+            <template v-if="job.manifest">
+              <p v-if="job.manifest.peak > 1" role="status" class="text-xs text-status-warning">{{ t('beats.clipWarning') }}</p>
+              <p v-if="job.manifest.peak === 0" class="text-xs text-status-warning">{{ t('beats.silentWarning') }}</p>
+              <div class="flex flex-wrap gap-2"><a v-for="artifact in job.manifest.artifacts" :key="artifact.id" class="beat-row inline-flex items-center text-accent2" :href="beatArtifactUrl(job.id, artifact.id)" :download="artifact.filename">{{ t('beats.download', { kind: artifact.filename }) }}</a></div>
+              <details><summary class="min-h-8 cursor-pointer py-1 text-xs">{{ t('beats.reviewManifest') }}</summary><p class="break-all text-xs text-text-dim">{{ job.manifest.document_sha256 }} · {{ job.manifest.algorithm_version }} · {{ t('beats.peak', { peak: job.manifest.peak.toFixed(3) }) }}</p><p v-for="warning in job.manifest.warnings ?? []" :key="warning" class="text-xs text-status-warning">{{ t(`beats.warnings.${warning}`) }}</p></details>
+            </template>
+            <div v-if="job.status === 'done' && job.request.mode === 'full'" class="flex flex-wrap gap-2"><button v-if="!editorProjects[job.id]" type="button" class="beat-row" :disabled="busy" @click="prepareEditor(job)">{{ t('beats.prepareEditor') }}</button><RouterLink v-else :to="`/editor/${editorProjects[job.id]}`" class="beat-row inline-flex items-center text-accent2">{{ t('beats.openEditor') }}</RouterLink><RouterLink to="/music/queue" class="beat-row inline-flex items-center text-accent2" @click="createSong(job)">{{ t('songFromBeat.title') }}</RouterLink><button v-if="job.manifest" type="button" class="beat-row" :disabled="busy" @click="useReference(job)">{{ t('beats.useReference') }}</button><RouterLink v-if="referenceJob === job.id" to="/music/stable-audio3" class="beat-row inline-flex items-center text-accent2">{{ t('beats.openReference') }}</RouterLink><RouterLink v-if="referenceJob === job.id" to="/music/queue" class="beat-row inline-flex items-center text-accent2">{{ t('beats.openQueueReference') }}</RouterLink><p v-if="referenceJob === job.id" class="text-xs text-text-dim">{{ t('beats.referenceHint') }}</p></div>
+          </div>
+        </li>
+        <li v-for="job in orphanRenders" :key="job.id" class="space-y-1 bg-panel px-2 py-1">
+          <div class="flex items-center gap-2 text-sm"><span class="min-w-0 flex-1 truncate">{{ beatTitle(job) }}</span><span class="shrink-0 text-xs text-text-dim">{{ jobStatus(job) }}</span><button v-if="job.error_code === 'beat_save_failed'" type="button" class="beat-row" :disabled="busy" @click="jobAction(job,'save')">{{ t('beats.retrySave') }}</button><button v-if="activeJob(job)" type="button" class="beat-row" :disabled="busy" @click="jobAction(job,'cancel')">{{ t('beats.cancel') }}</button><button v-else type="button" class="beat-row" :disabled="busy" @click="removeRender(job)">{{ t('beats.removeRender') }}</button></div>
+          <ProgressBar v-if="activeJob(job)" :value="renderPercent(job)" />
+          <p v-if="activeJob(job)" class="text-xs text-text-dim">{{ renderPercent(job) === null ? t('beats.renderWaiting') : t('beats.renderProgress', { percent: renderPercent(job) }) }}</p>
+          <SpeechAudioPreview v-if="fileUrl(job,'mix')" :src="fileUrl(job,'mix') ?? ''" :label="beatTitle(job)" preload="none" />
+          <template v-if="job.manifest">
+            <p v-if="job.manifest.peak > 1" role="status" class="text-xs text-status-warning">{{ t('beats.clipWarning') }}</p>
+            <p v-if="job.manifest.peak === 0" class="text-xs text-status-warning">{{ t('beats.silentWarning') }}</p>
+            <div class="flex flex-wrap gap-2"><a v-for="artifact in job.manifest.artifacts" :key="artifact.id" class="beat-row inline-flex items-center text-accent2" :href="beatArtifactUrl(job.id, artifact.id)" :download="artifact.filename">{{ t('beats.download', { kind: artifact.filename }) }}</a></div>
+            <details><summary class="min-h-8 cursor-pointer py-1 text-xs">{{ t('beats.reviewManifest') }}</summary><p class="break-all text-xs text-text-dim">{{ job.manifest.document_sha256 }} · {{ job.manifest.algorithm_version }} · {{ t('beats.peak', { peak: job.manifest.peak.toFixed(3) }) }}</p><p v-for="warning in job.manifest.warnings ?? []" :key="warning" class="text-xs text-status-warning">{{ t(`beats.warnings.${warning}`) }}</p></details>
+          </template>
+          <div v-if="job.status === 'done' && job.request.mode === 'full'" class="flex flex-wrap gap-2"><RouterLink to="/music/queue" class="beat-row inline-flex items-center text-accent2" @click="createSong(job)">{{ t('songFromBeat.title') }}</RouterLink><button v-if="job.manifest" type="button" class="beat-row" :disabled="busy" @click="useReference(job)">{{ t('beats.useReference') }}</button></div>
+        </li>
+      </ul>
+      <PaginationBar v-bind="barProps" compact @update:page="setPage" @update:page-size="setPageSize" />
+    </section>
     <button v-if="!draft && !busy" type="button" class="beat-button" @click="load()">{{ t('beats.refresh') }}</button>
     <div v-if="pinned && saved && pinned.id === saved.id" class="flex flex-wrap items-center gap-3 rounded-lg border border-accent2/50 p-3 text-sm"><span>{{ t('beats.pinnedBeat', { revision: pinned.revision }) }} · {{ t('beats.currentBeat', { revision: saved.revision }) }}</span><button v-if="pinned.revision !== saved.revision" type="button" class="beat-button" :disabled="busy || dirty" @click="usePinned">{{ t('beats.usePinned') }}</button></div>
-    <template v-if="draft && pattern">
+    <template v-if="draft && pattern && mode === 'advanced'">
       <fieldset :disabled="busy" class="space-y-5 rounded-xl border border-border bg-panel p-4">
         <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
           <label class="beat-label"><span>{{ t('beats.name') }}</span><input v-model="draft.title" class="beat-input" maxlength="120"></label>
@@ -352,15 +534,15 @@ onBeforeUnmount(() => { alive = false; generation++; controller?.abort(); stopPo
       <div class="flex flex-wrap items-center gap-3"><button type="button" class="beat-button border-accent2 bg-accent1/20" :disabled="busy || !dirty || outsideHits > 0" @click="save">{{ t('beats.save') }}</button><button type="button" class="beat-button" :disabled="busy || !dirty" @click="discard">{{ t('beats.discard') }}</button><span class="text-sm text-text-dim">{{ dirty ? t('beats.unsaved') : t('beats.saved', { revision: saved?.revision }) }}</span></div>
       <section class="space-y-3 rounded-xl border border-border bg-panel p-4"><div class="flex flex-wrap gap-2"><button type="button" class="beat-button" :disabled="busy || dirty || !kit" @click="reviewRender('preview')">{{ t('beats.preview') }}</button><button type="button" class="beat-button" :disabled="busy || dirty || !kit" @click="reviewRender('full')">{{ t('beats.render') }}</button></div><label class="flex min-h-11 items-center gap-2 text-sm"><input v-model="approximate" type="checkbox" :disabled="busy">{{ t('beats.approximate') }}</label><p class="text-xs text-text-dim">{{ t('beats.midiHint') }}</p><div v-if="estimate && renderRequest" class="space-y-2 rounded-lg border border-border p-3 text-sm"><h3 class="font-semibold">{{ t('beats.renderReview') }} · {{ t(renderRequest.mode === 'full' ? 'beats.full' : 'beats.patternOnly') }}</h3><p>{{ t('beats.duration', { seconds: estimate.duration_sec.toFixed(2) }) }} · {{ t('beats.required', { size: shortSize(estimate.required_free_bytes) }) }}</p><p>{{ t('beats.available', { size: shortSize(estimate.free_bytes) }) }} · {{ t('beats.temporary', { size: shortSize(estimate.temporary_bytes) }) }}</p><p v-if="!estimate.can_start">{{ t('beats.diskUnavailable') }}</p><button type="button" class="beat-button" :disabled="busy || !estimate.can_start || !revisionMatches" @click="startRender">{{ t('beats.confirmRender') }}</button></div></section>
       <details class="rounded-lg border border-border p-4"><summary class="min-h-11 cursor-pointer py-2 text-sm font-semibold">{{ t('beats.revisions') }}</summary><p class="text-xs text-text-dim">{{ t('beats.archiveHint') }}</p><button type="button" class="beat-button my-3" :disabled="busy || dirty" @click="archive">{{ t('beats.archiveBeat') }}</button><p class="mb-3 text-xs text-text-dim">{{ t('beats.restoreHint') }}</p><div v-for="version in revisions" :key="version.revision" class="flex flex-wrap items-center justify-between gap-2 border-t border-border py-2 text-sm"><span>{{ t('beats.revision', { revision: version.revision }) }} · {{ version.created_at }}</span><button type="button" class="beat-button" :disabled="busy || dirty || version.revision === saved?.revision" @click="mutate('restore',version.revision)">{{ t('beats.restore') }}</button></div></details>
-      <section class="space-y-3"><div class="flex flex-wrap items-center justify-between gap-3"><h3 class="font-semibold">{{ t('beats.history') }}</h3><button type="button" class="beat-button" @click="refreshJobs">{{ t('beats.refresh') }}</button></div><p class="text-xs text-text-dim">{{ t('beats.ongoing') }}</p><p v-if="!jobs.length" class="text-sm text-text-dim">{{ t('beats.empty') }}</p><article v-for="job in jobs" :key="job.id" class="space-y-3 rounded-xl border border-border bg-panel p-4"><div class="flex flex-wrap items-center justify-between gap-3"><span class="text-sm font-semibold">{{ t('beats.revision', { revision: job.beat_revision }) }} · {{ t(`beats.statuses.${job.status}`) }} · {{ t(job.request.mode === 'full' ? 'beats.full' : 'beats.patternOnly') }}</span><button v-if="activeJob(job)" type="button" class="beat-button" :disabled="busy" @click="jobAction(job,'cancel')">{{ t('beats.cancel') }}</button><button v-if="job.error_code === 'beat_save_failed'" type="button" class="beat-button" :disabled="busy" @click="jobAction(job,'save')">{{ t('beats.retrySave') }}</button></div><p v-if="job.error_code" role="status" class="text-sm text-status-warning">{{ t(`beats.errors.${job.error_code}`) }}</p><progress v-if="job.total_frames" class="w-full" :value="job.progress_frames ?? 0" :max="job.total_frames" :aria-label="t('beats.statuses.running')"/><p class="text-xs text-text-dim">{{ t('beats.elapsed', { seconds: elapsed(job) }) }}<template v-if="activeJob(job)"> · {{ eta(job) === null ? t('beats.etaUnknown') : t('beats.eta', { seconds: eta(job) }) }}</template></p><SpeechAudioPreview v-if="fileUrl(job,'mix')" :src="fileUrl(job,'mix') ?? ''" :label="t('beats.full')" preload="none" /><div v-if="job.status === 'done' && job.request.mode === 'full'" class="flex flex-wrap gap-3"><button v-if="!editorProjects[job.id]" type="button" class="beat-button" :disabled="busy" @click="prepareEditor(job)">{{ t('beats.prepareEditor') }}</button><RouterLink v-else :to="`/editor/${editorProjects[job.id]}`" class="beat-button inline-flex items-center text-accent2">{{ t('beats.openEditor') }}</RouterLink><RouterLink to="/music" class="beat-button inline-flex items-center text-accent2" @click="createSong(job)">{{ t('songFromBeat.title') }}</RouterLink><button v-if="job.manifest" type="button" class="beat-button" :disabled="busy" @click="useReference(job)">{{ t('beats.useReference') }}</button><RouterLink v-if="referenceJob === job.id" to="/music/stable-audio3" class="beat-button inline-flex items-center text-accent2">{{ t('beats.openReference') }}</RouterLink><RouterLink v-if="referenceJob === job.id" to="/music" class="beat-button inline-flex items-center text-accent2">{{ t('beats.openQueueReference') }}</RouterLink><p v-if="referenceJob === job.id" class="text-xs text-text-dim">{{ t('beats.referenceHint') }}</p></div><div v-if="job.manifest" class="space-y-3"><p v-if="job.manifest.peak > 1" role="status" class="text-sm text-status-warning">{{ t('beats.clipWarning') }}</p><p v-if="job.manifest.peak === 0" class="text-sm text-status-warning">{{ t('beats.silentWarning') }}</p><div class="flex flex-wrap gap-3"><a v-for="artifact in job.manifest.artifacts" :key="artifact.id" class="beat-button inline-flex items-center text-accent2" :href="beatArtifactUrl(job.id,artifact.id)" :download="artifact.filename">{{ t('beats.download', { kind: artifact.filename }) }}</a></div><details><summary class="min-h-11 cursor-pointer py-2 text-sm">{{ t('beats.reviewManifest') }}</summary><p class="break-all text-xs text-text-dim">{{ job.manifest.document_sha256 }} · {{ job.manifest.algorithm_version }} · {{ t('beats.peak', { peak: job.manifest.peak.toFixed(3) }) }}</p><p v-for="warning in job.manifest.warnings ?? []" :key="warning" class="text-xs text-status-warning">{{ t(`beats.warnings.${warning}`) }}</p></details></div></article></section>
     </template>
-    <details class="rounded-xl border border-border bg-panel p-4"><summary class="min-h-11 cursor-pointer py-2 text-sm font-semibold">{{ t('beats.importKit') }}</summary><p class="my-3 text-sm text-text-dim">{{ t('beats.importHint') }}</p><div class="grid gap-3 sm:grid-cols-2"><label class="beat-label"><span>{{ t('beats.manifest') }}</span><input type="file" accept="application/json,.json" :disabled="busy" class="beat-input" @change="pickFile($event,'manifest')"></label><label class="beat-label"><span>{{ t('beats.archive') }}</span><input type="file" accept="application/zip,.zip" :disabled="busy" class="beat-input" @change="pickFile($event,'archive')"></label></div><button type="button" class="beat-button mt-3" :disabled="busy || !manifestFile || !archiveFile" @click="importKit">{{ t('beats.import') }}</button></details>
+    <details v-if="mode === 'advanced'" class="rounded-xl border border-border bg-panel p-4"><summary class="min-h-11 cursor-pointer py-2 text-sm font-semibold">{{ t('beats.importKit') }}</summary><p class="my-3 text-sm text-text-dim">{{ t('beats.importHint') }}</p><div class="grid gap-3 sm:grid-cols-2"><label class="beat-label"><span>{{ t('beats.manifest') }}</span><input type="file" accept="application/json,.json" :disabled="busy" class="beat-input" @change="pickFile($event,'manifest')"></label><label class="beat-label"><span>{{ t('beats.archive') }}</span><input type="file" accept="application/zip,.zip" :disabled="busy" class="beat-input" @change="pickFile($event,'archive')"></label></div><button type="button" class="beat-button mt-3" :disabled="busy || !manifestFile || !archiveFile" @click="importKit">{{ t('beats.import') }}</button></details>
   </div>
 </template>
 
 <style scoped>
 @reference '../../style.css';
 .beat-button { @apply min-h-11 rounded-lg border border-border px-4 py-2 text-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent2 disabled:cursor-not-allowed disabled:opacity-50; }
+.beat-row { @apply min-h-8 shrink-0 rounded-md border border-border px-2 text-xs focus-visible:outline-2 focus-visible:outline-accent2 disabled:cursor-not-allowed disabled:opacity-50; }
 .beat-label { @apply flex min-w-0 flex-col gap-1.5 text-xs text-text-dim; }
 .beat-input { @apply min-h-11 w-full rounded-lg border border-border bg-panel-2 px-3 py-2 text-sm text-text focus-visible:outline-2 focus-visible:outline-accent2; }
 .beat-cell { @apply h-11 w-11 rounded-md border text-accent2 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent2; }

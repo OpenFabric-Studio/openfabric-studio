@@ -1,8 +1,9 @@
 export const mashupsEnglish = {
-  title: 'Mashups', intro: 'Keep the vocals from one song and build around the backing of another. Review the timing and every transition before rendering.',
+  title: 'Mashups', intro: 'Keep the vocals from one song and build around the backing of another. Review the timing and every transition before rendering. Using this tool does not give you the rights to those songs.',
   saved: 'Saved mashup', new: 'New mashup', reload: 'Reconnect', name: 'Mashup name', unknown: 'Unknown', preparing: 'Preparing independent source copies and stems',
   source: 'Source {side}', excerptStart: 'Excerpt start (seconds)', excerptEnd: 'Excerpt end (seconds)', inspect: 'Review source and disk space',
-  totalForecast: 'Both sources · Required: {required} · Available: {free}', forecast: 'Required: {required} · Available: {free}', separatorMissing: 'Local separation files are unavailable. Install Separation in Settings before preparing these sources.',
+  totalForecast: 'Both sources · Required: {required} · Available: {free}', forecast: 'Required: {required} · Available: {free}', separatorMissing: 'Prepare both songs needs Separation, and it is not installed yet.', setupSeparation: 'Set up Separation',
+  prepareBlocked: 'Prepare stays off until Review source and disk space finishes and both songs can start.',
   sourceHelp: 'Select two completed library versions. Each excerpt can be up to 10 minutes and must begin at a downbeat and contain whole bars for this fixed-tempo workflow.',
   hash: 'Source SHA-256', prepare: 'Prepare both songs', sameSource: 'Choose two different versions.', preparingHelp: 'Preparation continues on the backend after you leave this page. Source files remain unchanged.',
   cancelPreparation: 'Cancel preparation', retryPreparation: 'Retry preparation', disconnected: 'Connection lost. Saved work continues; reconnect to recover its current state.',

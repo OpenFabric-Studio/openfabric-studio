@@ -211,12 +211,36 @@ async function perform(work: (signal: AbortSignal) => Promise<MusicQueueSnapshot
   finally { if (current()) { busy.value = false; actionController = undefined; poll.start(!succeeded) } }
   return succeeded
 }
+const startsImmediately = computed(() => snapshot.value?.status === 'idle' && pendingCount.value === 0)
+function submitLabel(): string {
+  return t(startsImmediately.value ? (total.value === 1 ? 'musicQueue.generateOne' : 'musicQueue.generate') : (total.value === 1 ? 'musicQueue.enqueueOne' : 'musicQueue.enqueue'), { count: total.value })
+}
+function durationText(engine: Engine): string {
+  const plan = modelPlan(engine)
+  if (!plan) return ''
+  if (plan.duration_mode !== 'model_led') return t('musicQueue.target', { duration: formatDuration(plan.effective_duration_seconds ?? 0) })
+  return t(engine === 'yue2' ? 'musicQueue.modelLed' : 'musicQueue.modelLedTask')
+}
+function planProblems(engine: Engine): string[] {
+  const plan = modelPlan(engine)
+  if (!plan) return []
+  const missingBase = plan.readiness.error_code === 'conditioning_model_changed' && plan.readiness.weights_ready === false
+  const messages: string[] = []
+  if (plan.readiness.ready === false) messages.push(missingBase ? t('musicQueue.baseModelMissing') : readinessText(plan.readiness))
+  if (plan.error_code && !(missingBase && plan.error_code === 'conditioning_model_changed')) messages.push(errorText(plan.error_code, 'musicQueue.errors.incompatible'))
+  return messages
+}
 async function enqueue() {
   const plan = preview.value, revision = snapshot.value?.revision
+  const startAfter = snapshot.value?.status === 'idle' && pendingCount.value === 0
   if (!canEnqueue.value || !plan || revision === undefined) return
   submissionKey ??= crypto.randomUUID()
   const saved = await perform(signal => music.enqueueMusicQueue({ brief: plan.brief, selections: plan.selections, preview_fingerprint: plan.fingerprint, revision, submission_key: submissionKey ?? '' }, signal))
-  if (saved && alive) { submissionKey = null; await nextTick(); if (alive) queueHeading.value?.focus() }
+  if (!saved || !alive) return
+  submissionKey = null
+  const next = snapshot.value
+  if (startAfter && next?.status === 'idle' && pendingCount.value > 0) await perform(signal => music.controlMusicQueue({ revision: next.revision, action: 'start' }, signal))
+  if (alive) { await nextTick(); if (alive) queueHeading.value?.focus() }
 }
 function control(action: MusicQueueControlRequest['action']) {
   const revision = snapshot.value?.revision
@@ -327,7 +351,7 @@ onBeforeUnmount(() => { alive = false; ++previewGeneration; ++actionGeneration; 
             <li v-for="(selection, index) in selections" :key="selection.engine" class="space-y-3 border-t border-border pt-4">
               <MusicTermsCard :engine="selection.engine" operation="generation" @blocked="termsBlocked[selection.engine] = $event" />
               <div class="flex items-start justify-between gap-3"><h3 class="text-sm font-medium text-text"><span class="mr-2 text-text-dim">{{ index + 1 }}.</span>{{ label(selection.engine) }}</h3><label class="mq-label w-24 shrink-0 text-xs">{{ t('musicQueue.variations') }}<input v-model.number="selection.variations" :name="`variations_${selection.engine}`" :aria-label="t('musicQueue.variationLabel', { model: label(selection.engine) })" type="number" min="1" max="8" step="1" required class="mq-input" /></label></div>
-              <template v-if="modelPlan(selection.engine)"><p class="text-sm text-text-dim">{{ modelPlan(selection.engine)?.duration_mode === 'model_led' ? t('musicQueue.modelLed') : t('musicQueue.target', { duration: formatDuration(modelPlan(selection.engine)?.effective_duration_seconds ?? 0) }) }}</p><p v-for="adjustment in modelPlan(selection.engine)?.adjustments ?? []" :key="`${adjustment.field}-${adjustment.code}`" class="text-xs text-status-queued">{{ t('musicQueue.adjustment', { requested: adjustment.requested, effective: adjustment.effective }) }}</p><p v-if="modelPlan(selection.engine)?.readiness.ready === false" role="alert" class="text-sm text-status-failed">{{ readinessText(modelPlan(selection.engine)?.readiness) }}</p><p v-if="modelPlan(selection.engine)?.error_code" role="alert" class="text-sm text-status-failed">{{ errorText(modelPlan(selection.engine)?.error_code, 'musicQueue.errors.incompatible') }}</p></template>
+              <template v-if="modelPlan(selection.engine)"><p class="text-sm text-text-dim">{{ durationText(selection.engine) }}</p><p v-for="adjustment in modelPlan(selection.engine)?.adjustments ?? []" :key="`${adjustment.field}-${adjustment.code}`" class="text-xs text-status-queued">{{ t('musicQueue.adjustment', { requested: adjustment.requested, effective: adjustment.effective }) }}</p><p v-for="problem in planProblems(selection.engine)" :key="problem" role="alert" class="text-sm text-status-failed">{{ problem }}</p></template>
               <AceSongFromBeatControls v-if="selection.engine === 'ace_step'" v-model:mode="aceSourceMode" :preview="modelPlan('ace_step')?.conditioning_preview" :fingerprint="preview?.fingerprint" :instrumental="instrumental" :supported="readinessFor('ace_step')?.supported ?? false" :disabled="busy" :source-draft="aceSourceDraft" @change="setAceConditioning" @validity="aceSourceValid = $event" @refresh="loadCatalog" @draft-applied="aceDraftApplied" />
               <template v-if="selection.engine === 'stable_audio3'">
                 <p class="text-xs text-text-dim">{{ t('musicQueue.retainedReference') }}</p>
@@ -348,13 +372,13 @@ onBeforeUnmount(() => { alive = false; ++previewGeneration; ++actionGeneration; 
           <p v-if="selections.length && !request" class="text-xs text-status-queued">{{ t('musicQueue.invalidBrief') }}</p>
           <p class="border-t border-border pt-4 text-xs leading-relaxed text-text-dim">{{ t('musicQueue.executionHint') }}</p>
           <button type="button" :disabled="!preview || previewLoading" class="mq-text-button w-full justify-between" @click="showInputs = true">{{ t('musicQueue.adaptedInputs') }}<AppIcon name="expand" /></button>
-          <button type="submit" form="music-queue-brief" class="mq-button accent-gradient w-full text-white" :disabled="!canEnqueue">{{ t(total === 1 ? 'musicQueue.enqueueOne' : 'musicQueue.enqueue', { count: total }) }}</button>
-          <p class="text-center text-xs leading-relaxed text-text-dim">{{ t('musicQueue.enqueueHint') }}</p>
+          <button type="submit" form="music-queue-brief" class="mq-button accent-gradient w-full text-white" :disabled="!canEnqueue">{{ submitLabel() }}</button>
+          <p class="text-center text-xs leading-relaxed text-text-dim">{{ t(startsImmediately ? 'musicQueue.generateHint' : snapshot?.status === 'idle' && pendingCount ? 'musicQueue.waitingHint' : 'musicQueue.enqueueHint') }}</p>
         </aside>
       </div>
 
       <section aria-labelledby="music-queue-heading" class="space-y-4">
-        <div class="flex flex-wrap items-center justify-between gap-3"><h2 id="music-queue-heading" ref="queueHeading" tabindex="-1" class="rounded text-lg font-semibold text-text focus-visible:outline-2 focus-visible:outline-accent2">{{ t('musicQueue.queue') }}</h2><div class="flex flex-wrap gap-2"><button v-if="batches.length" type="button" class="mq-button" @click="newBrief">{{ t('musicQueue.newBrief') }}</button><button v-if="snapshot?.status === 'blocked'" type="button" class="mq-button" :disabled="busy" @click="control('cancel_active')">{{ t('musicQueue.retryCleanup') }}</button><template v-if="running"><button type="button" class="mq-button" :disabled="busy || snapshot?.status === 'pausing'" @click="control('pause')">{{ t(snapshot?.status === 'pausing' ? 'musicQueue.pausing' : 'musicQueue.pause') }}</button><button type="button" class="mq-button text-status-failed" :disabled="busy || !activeItem" @click="control('cancel_active')">{{ t('musicQueue.cancelActive') }}</button></template><button v-else type="button" class="mq-button border-accent2 text-accent2" :disabled="busy || !snapshot || !pendingCount || snapshot.status === 'blocked'" @click="control('start')">{{ t(snapshot?.status === 'paused' ? 'musicQueue.resume' : 'musicQueue.start') }}</button></div></div>
+        <div class="flex flex-wrap items-center justify-between gap-3"><h2 id="music-queue-heading" ref="queueHeading" tabindex="-1" class="rounded text-lg font-semibold text-text focus-visible:outline-2 focus-visible:outline-accent2">{{ t('musicQueue.queue') }}</h2><div class="flex flex-wrap gap-2"><button v-if="batches.length" type="button" class="mq-button" @click="newBrief">{{ t('musicQueue.newBrief') }}</button><button v-if="snapshot?.status === 'blocked'" type="button" class="mq-button" :disabled="busy" @click="control('cancel_active')">{{ t('musicQueue.retryCleanup') }}</button><template v-if="running"><button type="button" class="mq-button" :disabled="busy || snapshot?.status === 'pausing'" @click="control('pause')">{{ t(snapshot?.status === 'pausing' ? 'musicQueue.pausing' : 'musicQueue.pause') }}</button><button type="button" class="mq-button text-status-failed" :disabled="busy || !activeItem" @click="control('cancel_active')">{{ t('musicQueue.cancelActive') }}</button></template><button v-else-if="pendingCount" type="button" class="mq-button border-accent2 text-accent2" :disabled="busy || !snapshot || snapshot.status === 'blocked'" @click="control('start')">{{ t(snapshot?.status === 'paused' ? 'musicQueue.resume' : 'musicQueue.start') }}</button></div></div>
         <p v-if="!snapshot" role="status" class="text-sm text-text-dim">{{ t('musicQueue.loading') }}</p>
         <p v-else-if="!queueBatches.length" class="rounded-2xl border border-dashed border-border p-7 text-sm text-text-dim">{{ t('musicQueue.emptyQueue') }}</p>
         <article v-for="batch in queueBatches" :key="batch.id" data-queue-batch class="space-y-4 rounded-2xl border border-border bg-panel p-4 sm:p-5">

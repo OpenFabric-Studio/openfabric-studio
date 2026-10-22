@@ -81,6 +81,22 @@ class OfflineDemucs:
             '--float32', '-o', str(output / 'separated'), str(audio)]
 
 
+def _demucs_package(engine: Path) -> Path | None:
+    """The demucs package, either a source checkout or the managed venv install."""
+    checkout = engine / 'demucs'
+    if (checkout / 'pretrained.py').is_file():
+        return checkout
+    matches = sorted((engine / '.venv' / 'lib').glob('python*/site-packages/demucs'))
+    if sys.platform == 'win32':
+        matches.extend(sorted((engine / '.venv' / 'Lib' / 'site-packages').glob('demucs')))
+    for candidate in matches:
+        if candidate.is_symlink() or candidate.resolve() != candidate or not candidate.is_relative_to(engine.resolve()):
+            continue
+        if (candidate / 'pretrained.py').is_file():
+            return candidate
+    return None
+
+
 def offline_demucs(quality: Literal['fast', 'high'], *, engine: Path | None = None,
                    checkpoints: Path | None = None) -> OfflineDemucs:
     """Read-only local readiness; never starts Python, uv, or a model download.
@@ -99,14 +115,15 @@ def offline_demucs(quality: Literal['fast', 'high'], *, engine: Path | None = No
     try:
         # The interpreter may be a normal venv symlink. Source/cache paths may
         # not escape their configured roots through symbolic components.
+        package = _demucs_package(engine)
         if (engine.is_symlink() or engine.resolve() != engine or not python.is_file()
-                or checkpoints.is_symlink() or checkpoints.resolve() != checkpoints):
+                or checkpoints.is_symlink() or checkpoints.resolve() != checkpoints or package is None):
             raise VoiceSeparationError('separation_unavailable')
         for name in ('pretrained.py', 'repo.py', 'separate.py'):
-            source = engine / 'demucs' / name
+            source = package / name
             if source.is_symlink() or not source.is_file() or source.stat().st_size > 1024**2:
                 raise VoiceSeparationError('separation_unavailable')
-        bag_path = engine / 'demucs/remote' / (model + '.yaml')
+        bag_path = package / 'remote' / (model + '.yaml')
         if bag_path.is_symlink() or bag_path.resolve() != bag_path or bag_path.stat().st_size > 4096:
             raise VoiceSeparationError('separation_unavailable')
         files: list[tuple[Path, str, tuple[int, int, int, int, int]]] = []

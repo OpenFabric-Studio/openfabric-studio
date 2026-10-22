@@ -6,7 +6,8 @@ export const appRoutes: RouteRecordRaw[] = [
     {
       path: '/music', component: () => import('./views/music/MusicPage.vue'),
       children: [
-        { path: '', name: 'music', component: () => import('./views/music/MusicQueuePage.vue') },
+        { path: '', name: 'music', component: () => import('./views/music/MusicLanding.vue') },
+        { path: 'queue', name: 'music-queue', component: () => import('./views/music/MusicQueuePage.vue') },
         { path: 'beats', name: 'music-beats', component: () => import('./views/music/BeatMakerPage.vue'), props: route => ({ beatId: typeof route.query.beat_id === 'string' ? route.query.beat_id : undefined, revision: typeof route.query.revision === 'string' ? route.query.revision : undefined }) },
         { path: 'voice-replacement', name: 'music-voice-replacement', component: () => import('./views/music/ReplacementPage.vue'), props: route => ({ planId: typeof route.query.plan_id === 'string' ? route.query.plan_id : undefined }) },
         { path: 'beat-song-mix', name: 'music-beat-song-mix', component: () => import('./views/music/BeatSongMixPage.vue'), props: route => ({ planId: typeof route.query.plan_id === 'string' ? route.query.plan_id : undefined }) },

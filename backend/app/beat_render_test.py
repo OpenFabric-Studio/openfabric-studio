@@ -3,7 +3,10 @@ from __future__ import annotations
 
 import hashlib
 import io
+import os
 from pathlib import Path
+import stat
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -12,12 +15,23 @@ import zipfile
 import numpy as np
 import soundfile as sf
 
-from app import beat_render, db
+from app import beat_render, db, export_provenance
 from app.beat_contracts import BeatError, BeatInstrumentManifest, BeatJobRequest, BeatStep
 from app.beat_contracts_test import document_fixture, manifest_fixture
 
 
 class BeatRenderTests(unittest.TestCase):
+    def test_float_wav_playback_is_sixteen_bit_pcm(self) -> None:
+        source = self.root / 'float.wav'
+        samples = np.linspace(-0.5, 0.5, 480, dtype=np.float32)
+        sf.write(source, samples, 48000, subtype='FLOAT')
+        body = beat_render.audible_wav(source)
+        info = sf.info(io.BytesIO(body))
+        played, rate = sf.read(io.BytesIO(body), dtype='float32')
+        self.assertEqual((info.format, info.subtype, rate), ('WAV', 'PCM_16', 48000))
+        self.assertLess(float(np.max(np.abs(played - samples))), 1 / 32767)
+
+
     def setUp(self) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.object(db, 'FILES_DIR', self.root / 'files'))
@@ -41,7 +55,7 @@ class BeatRenderTests(unittest.TestCase):
 
     def test_procedural_kit_has_real_hash_bound_samples_and_no_install_dependency(self) -> None:
         kit = beat_render.load_kit('procedural-core')
-        self.assertEqual(len(kit.instruments), 8)
+        self.assertEqual(len(kit.instruments), 9)
         for instrument in kit.instruments:
             for region in instrument.regions:
                 path = beat_render.resolve_sample(kit, region.asset_id)
@@ -83,6 +97,97 @@ class BeatRenderTests(unittest.TestCase):
         self.assertGreater(float(np.max(np.abs(audio))), 1)
         self.assertEqual(manifest.master_gain, 1)
         self.assertIn('beat_peak_over_one', manifest.warnings)
+
+    def _styled(self, version: str):
+        kit = self.kit(amplitude=4)
+        document = document_fixture(kit).model_copy(update={'renderer_version': version})
+        document.patterns[0].lanes[0].steps[:] = [BeatStep(index=0, velocity=127)]
+        request = BeatJobRequest(beat_id=document.id, expected_revision=0, mode='full', submission_key='d' * 32)
+        identifier = hashlib.sha256(version.encode()).hexdigest()[:32]
+        directory = beat_render.workspace(identifier, create=True) / 'output'
+        return kit, document, request, identifier, directory
+
+    def test_style_arrangement_replaces_mix_and_stems_with_the_same_peak(self) -> None:
+        _kit, document, request, identifier, directory = self._styled('beat-disco-v1')
+        arranged = np.full((12, 2), np.float32(0.4))
+        with patch.object(beat_render, 'hits_available', return_value=True), \
+                patch.object(beat_render, 'soundbank_available', return_value=False), \
+                patch.object(beat_render, 'system_drums_available', return_value=False), \
+                patch.object(beat_render, 'render_hits', return_value=arranged), \
+                patch.object(beat_render, 'groove_names', return_value=['bass_hard_c', 'perc_swash']):
+            manifest = beat_render.render(document, request, _kit, identifier, directory)
+        mix_artifact = next(item for item in manifest.artifacts if item.kind == 'mix')
+        mix = sf.read(directory / mix_artifact.filename, dtype='float32', always_2d=True)[0]
+        stems = [sf.read(directory / item.filename, dtype='float32', always_2d=True)[0]
+            for item in manifest.artifacts if item.kind == 'stem']
+        self.assertTrue(np.array_equal(np.sum(np.stack(stems), axis=0, dtype=np.float32), mix))
+        self.assertTrue(np.array_equal(stems[0], mix))
+        self.assertTrue(all(float(np.max(np.abs(stem))) == 0 for stem in stems[1:]))
+        self.assertAlmostEqual(manifest.peak, 0.4)
+        self.assertNotIn('beat_peak_over_one', manifest.warnings)
+        proof = export_provenance.read(directory / mix_artifact.filename)
+        text = '\n'.join(proof.transformations)
+        self.assertIn('bass_hard_c', text)
+        self.assertIn('perc_swash', text)
+        self.assertNotIn('Synth bass, electronic ticks, and General MIDI were not used', text)
+        self.assertNotIn('Deterministic CPU sample scheduling', text)
+        self.assertTrue(proof.music_evidence is not None and any(
+            item.component_id == 'beat-hit:bass_hard_c' for item in proof.music_evidence.components))
+        self.assertFalse(any(item.role == 'conditioning_reference' for item in proof.components))
+
+    def test_system_arrangement_failure_keeps_the_procedural_mix(self) -> None:
+        _kit, document, request, identifier, directory = self._styled('beat-hiphop-v1')
+        with patch.object(beat_render, 'hits_available', return_value=False), \
+                patch.object(beat_render, 'soundbank_available', return_value=False), \
+                patch.object(beat_render, 'system_drums_available', return_value=True), \
+                patch.object(beat_render, '_render_system_arrangement', side_effect=BeatError('beat_worker_failed')):
+            manifest = beat_render.render(document, request, _kit, identifier, directory)
+        mix_artifact = next(item for item in manifest.artifacts if item.kind == 'mix')
+        proof = export_provenance.read(directory / mix_artifact.filename)
+        text = '\n'.join(proof.transformations)
+        self.assertIn('Deterministic CPU sample scheduling', text)
+        self.assertNotIn('Mac system General MIDI', text)
+        self.assertGreater(manifest.peak, 1)
+        stems = [sf.read(directory / item.filename, dtype='float32', always_2d=True)[0]
+            for item in manifest.artifacts if item.kind == 'stem']
+        mix = sf.read(directory / mix_artifact.filename, dtype='float32', always_2d=True)[0]
+        self.assertTrue(np.array_equal(np.sum(np.stack(stems), axis=0, dtype=np.float32), mix))
+
+    def test_system_drums_compile_into_app_data_and_skip_a_missing_compiler(self) -> None:
+        beat_render._gm_prepare_stamp = None
+        script = beat_render._gm_script()
+        binary = beat_render._gm_binary_path()
+        binary.parent.mkdir(parents=True, exist_ok=True)
+        binary.write_bytes(b'planted')
+        binary.chmod(0o777)
+        bank = self.root / 'gs_instruments.dls'
+        bank.write_bytes(b'dls')
+        calls: list[list[str]] = []
+
+        def compile_helper(args: list[str], **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
+            calls.append([str(item) for item in args])
+            output = Path(args[args.index('-o') + 1])
+            output.write_bytes(b'helper')
+            os.chmod(output, 0o755)
+            return subprocess.CompletedProcess(args, 0)
+
+        with patch.object(beat_render.sys, 'platform', 'darwin'), patch.object(beat_render, '_GM_BANK', bank), \
+                patch.object(beat_render.subprocess, 'run', side_effect=compile_helper):
+            self.assertTrue(beat_render.system_drums_available())
+        self.assertEqual(calls[0][0], 'swiftc')
+        self.assertTrue(Path(calls[0][calls[0].index('-o') + 1]).is_relative_to(self.root))
+        self.assertNotEqual(Path(calls[0][calls[0].index('-o') + 1]).parent, Path(tempfile.gettempdir()))
+        self.assertTrue(binary.is_file())
+        self.assertFalse(binary.stat().st_mode & stat.S_IWOTH)
+        self.assertNotEqual(binary.read_bytes(), b'planted')
+        beat_render._gm_prepare_stamp = None
+        with patch.object(beat_render.sys, 'platform', 'darwin'), patch.object(beat_render, '_GM_BANK', bank), \
+                patch.object(beat_render.subprocess, 'run', side_effect=FileNotFoundError('swiftc')), \
+                patch.object(beat_render, '_gm_known_good', return_value=False):
+            self.assertFalse(beat_render.system_drums_available())
+            self.assertFalse(beat_render.system_drums_available())
+        self.assertEqual(beat_render._gm_prepare_stamp, script.stat().st_mtime)
+        beat_render._gm_prepare_stamp = None
 
     def test_owned_sample_resolver_uses_retained_bytes_and_keeps_hash_validation(self) -> None:
         kit = self.kit()

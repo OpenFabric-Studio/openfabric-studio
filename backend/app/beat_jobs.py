@@ -39,7 +39,7 @@ _unverified: dict[str, WorkerIdentity] = {}
 _closing = False
 _id = TypeAdapter(BeatId)
 MAX_JOBS = 1000
-MAX_QUEUED = 8
+MAX_QUEUED = 9
 RESERVE = 256 * 1024 * 1024
 
 
@@ -108,6 +108,116 @@ def get(identifier: str) -> BeatJob:
         except (OSError, ValueError):
             pass
     return job
+
+
+_ACTIVE = frozenset({'queued', 'running', 'cancelling', 'saving'})
+
+
+def _path_inside(path: Path, directory: Path) -> bool:
+    try:
+        return path.resolve().is_relative_to(directory.resolve())
+    except (OSError, RuntimeError):
+        return False
+
+
+def _outside_original(track_id: int, directory: Path) -> Path | None:
+    from . import audio_version_store
+    root = db.FILES_DIR.resolve()
+    for item in audio_version_store.list_for_track(db.get_db(), track_id):
+        if item.public.kind != 'original' or item.public.status != 'done' or item.path is None:
+            continue
+        try:
+            path = item.path.resolve()
+        except (OSError, RuntimeError):
+            continue
+        if path.is_file() and path.is_relative_to(root) and not _path_inside(path, directory):
+            return path
+    return None
+
+
+def _retain_library_playback(directory: Path) -> None:
+    """Point a library track at its retained copy before this workspace is removed."""
+    from . import audio_version_store
+    from .audio_versions import retain_original
+    connection = db.get_db()
+    rows = connection.execute('SELECT id, audio_path FROM tracks').fetchall()
+    for row in rows:
+        raw_path: object = row['audio_path']
+        raw_id: object = row['id']
+        if not isinstance(raw_path, str) or not raw_path or not isinstance(raw_id, int) or isinstance(raw_id, bool):
+            continue
+        audio = Path(raw_path)
+        if not _path_inside(audio, directory):
+            continue
+        outside = _outside_original(raw_id, directory)
+        if outside is None and audio.is_file():
+            retain_original(raw_id, audio)
+            outside = _outside_original(raw_id, directory)
+        if outside is None:
+            if audio.is_file():
+                raise BeatError('beat_render_in_use')
+            continue
+        if not db.update_track_audio(raw_id, outside):
+            raise BeatError('beat_render_in_use')
+        for item in audio_version_store.list_for_track(connection, raw_id):
+            captured = item.captured_source
+            if captured is not None and _path_inside(captured, directory):
+                connection.execute('UPDATE audio_versions SET captured_source_path=? WHERE id=?', (str(outside), item.public.id))
+        connection.commit()
+
+
+async def remove_document(identifier: str, expected_revision: int) -> None:
+    """Delete a beat, its history, and its finished renders. A live render stays."""
+    identifier = _identifier(identifier)
+    async with _lock:
+        if _closing:
+            raise BeatError('beat_cleanup_failed')
+        connection = db.get_db()
+        rows = connection.execute('SELECT id FROM beat_render_jobs WHERE beat_id=?', (identifier,)).fetchall()
+        publications = connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='music_project_publications'").fetchone() is not None
+        for row in rows:
+            render_id = str(row['id'])
+            if render_id in _tasks or render_id in _unverified:
+                raise BeatError('beat_render_busy')
+            if get(render_id).status in _ACTIVE:
+                raise BeatError('beat_render_busy')
+            if publications and connection.execute('SELECT 1 FROM music_project_publications WHERE idempotency_key=?', ('beat-render:' + render_id,)).fetchone() is not None:
+                raise BeatError('beat_render_in_use')
+        for row in rows:
+            _retain_library_playback(beat_render.workspace(str(row['id'])))
+        for render_id in beat_store.purge(identifier, expected_revision):
+            directory = beat_render.workspace(render_id)
+            if directory.exists():
+                shutil.rmtree(directory)
+
+
+async def remove(identifier: str) -> None:
+    """Delete a finished render and its files. A live render or an editor handoff stays."""
+    identifier = _identifier(identifier)
+    async with _lock:
+        if identifier in _tasks or identifier in _unverified or _closing:
+            raise BeatError('beat_render_busy')
+        job = get(identifier)
+        if job.status in _ACTIVE:
+            raise BeatError('beat_render_busy')
+        connection = db.get_db()
+        if (connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='music_project_publications'").fetchone() is not None
+                and connection.execute('SELECT 1 FROM music_project_publications WHERE idempotency_key=?', ('beat-render:' + identifier,)).fetchone() is not None):
+            raise BeatError('beat_render_in_use')
+        directory = beat_render.workspace(identifier)
+        _retain_library_playback(directory)
+        connection.execute('BEGIN IMMEDIATE')
+        try:
+            connection.execute('DELETE FROM beat_submissions WHERE job_id=?', (identifier,))
+            deleted = connection.execute('DELETE FROM beat_render_jobs WHERE id=?', (identifier,)).rowcount
+            if deleted != 1:
+                raise BeatError('beat_job_not_found')
+            connection.commit()
+        except BaseException:
+            connection.rollback()
+            raise
+        if directory.exists():
+            shutil.rmtree(directory)
 
 
 def list_jobs(beat_id: str | None = None) -> list[BeatJob]:
@@ -281,10 +391,16 @@ async def _publish(identifier: str) -> BeatJob:
         source = beat_render.workspace(identifier) / 'output' / mix.filename
         track_id = record.track_id
         if track_id is None:
+            from . import export_provenance
+            try:
+                recorded = export_provenance.read(source).music_evidence
+            except export_provenance.ProvenanceError:
+                recorded = None
+            evidence = recorded if recorded is not None else beat_render.sample_evidence(record.kit, compiled)
             params: JsonObject = {'beat_id': record.document.id, 'beat_revision': record.document.revision,
                 'beat_render_id': identifier, 'beat_document_sha256': manifest.document_sha256,
                 'beat_events_sha256': manifest.events_sha256, 'source_ancestry_complete': True,
-                '_music_evidence': beat_render.sample_evidence(record.kit, compiled).model_dump(mode='json')}
+                '_music_evidence': evidence.model_dump(mode='json')}
             track_id = db.insert_track(model='beat', title=record.document.title, lyrics='', seed=record.document.seed,
                 duration_ms=manifest.frames * 1000 / beat_render.RATE, wall_ms=None, params=params,
                 audio_path=source, abc_path=None, beat_job_id=identifier)

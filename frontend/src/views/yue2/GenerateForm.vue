@@ -292,6 +292,7 @@ async function submit() {
     <div class="space-y-4 rounded-xl border border-border bg-panel p-4">
       <VoiceSelect link @select="selectedVoiceId = $event" />
       <MusicTermsCard engine="yue2" operation="generation" @blocked="termsBlocked = $event" />
+      <p class="text-xs leading-relaxed text-text-dim">{{ t('yueGen.weights') }}</p>
       <button type="button" class="accent-gradient w-full rounded-lg py-2.5 text-sm font-semibold text-white disabled:opacity-50" :disabled="termsBlocked || submitting || !generationAvailable || !arAdapterValid || !narAdapterValid || invalidBpm || applyingScore || externalAbc && musicalChoicesPending" @click="submit">
         {{ submitting ? t('yueGen.submitting') : t('yueGen.submit') }}
       </button>

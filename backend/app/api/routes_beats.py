@@ -15,8 +15,8 @@ from starlette.types import Message
 
 from .. import beat_jobs, beat_presets, beat_projects, beat_render, beat_store
 from ..beat_compile import compile_events
-from ..beat_contracts import (BeatArchiveResponse, BeatCreateRequest, BeatDocument, BeatDocuments,
-    BeatError, BeatHumanizeRequest, BeatInstrumentManifest, BeatJob, BeatJobRequest, BeatJobs, BeatKits, BeatRestoreRequest,
+from ..beat_contracts import (BeatArchiveResponse, BeatCreateRequest, BeatDocument, BeatDocuments, BeatEasyRequest, BeatEasyResponse,
+    BeatError, BeatHumanizeRequest, BeatInstrumentManifest, BeatJob, BeatJobRequest, BeatJobs, BeatKits, BeatRemoval, BeatRenderRemoval, BeatRestoreRequest,
     BeatRevisions, BeatStoragePreview, BeatUpdateRequest, BeatVariationRequest)
 from ..beat_preset_contracts import (BeatPresetCatalog, BeatPresetCompilation, BeatPresetCompileRequest)
 from ..beat_project_contracts import MusicProjectPublication
@@ -68,6 +68,12 @@ router = APIRouter(prefix='/api/beats', tags=['beats'], route_class=BeatRoute)
 @router.get('', response_model=BeatDocuments)
 async def list_documents() -> BeatDocuments:
     return BeatDocuments(documents=beat_store.list_documents())
+
+
+@router.post('/easy', response_model=BeatEasyResponse, status_code=201)
+async def easy(body: BeatEasyRequest) -> BeatEasyResponse:
+    await run_owned_thread(beat_render.load_kit, 'procedural-core', None)
+    return BeatEasyResponse(documents=beat_store.create_easy_variations(body))
 
 
 @router.post('', response_model=BeatDocument, status_code=201)
@@ -133,6 +139,12 @@ async def _empty(request: Request) -> None:
         raise HTTPException(422, 'beat_pattern_invalid')
 
 
+@router.delete('/renders/{render_id}', response_model=BeatRenderRemoval)
+async def remove_render(render_id: str) -> BeatRenderRemoval:
+    await beat_jobs.remove(render_id)
+    return BeatRenderRemoval(render_id=render_id)
+
+
 @router.post('/renders/{render_id}/cancel', response_model=BeatJob)
 async def cancel(render_id: str, request: Request) -> BeatJob:
     await _empty(request)
@@ -152,8 +164,11 @@ async def create_project(render_id: str, request: Request) -> MusicProjectPublic
 
 
 @router.get('/renders/{render_id}/artifacts/{artifact_id}')
-async def artifact(render_id: str, artifact_id: str) -> FileResponse:
+async def artifact(render_id: str, artifact_id: str) -> Response:
     path, item = await run_owned_thread(beat_jobs.artifact, render_id, artifact_id)
+    if item.media_type == 'audio/wav':
+        body = await run_owned_thread(beat_render.audible_wav, path)
+        return Response(content=body, media_type='audio/wav', headers={'Content-Disposition': f'inline; filename="{item.filename}"', 'Cache-Control': 'no-store'})
     return FileResponse(path, media_type=item.media_type, filename=item.filename)
 
 
@@ -167,6 +182,12 @@ async def update(beat_id: str, body: BeatUpdateRequest) -> BeatDocument:
     kit = await run_owned_thread(beat_render.load_kit, body.document.kit_id, body.document.kit_manifest_sha256)
     await run_owned_thread(compile_events, body.document, beat_render.RATE, kit)
     return beat_store.update(beat_id, body.expected_revision, body.document)
+
+
+@router.delete('/{beat_id}/removal', response_model=BeatRemoval)
+async def remove_document(beat_id: str, expected_revision: Annotated[int, Query(ge=0, le=9007199254740991)]) -> BeatRemoval:
+    await beat_jobs.remove_document(beat_id, expected_revision)
+    return BeatRemoval(beat_id=beat_id)
 
 
 @router.delete('/{beat_id}', response_model=BeatArchiveResponse)

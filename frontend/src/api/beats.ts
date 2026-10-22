@@ -1,6 +1,6 @@
 import { apiFetch } from './http'
-import { parseBeatArchiveResponse, parseBeatCreateRequest, parseBeatDocument, parseBeatDocuments, parseBeatHumanizeRequest, parseBeatJob, parseBeatJobRequest, parseBeatJobs, parseBeatKits, parseBeatRestoreRequest, parseBeatRevisions, parseBeatStoragePreview, parseBeatUpdateRequest, parseBeatVariationRequest } from './generated'
-import type { BeatCreateRequest, BeatHumanizeRequest, BeatJobRequest, BeatRestoreRequest, BeatUpdateRequest, BeatVariationRequest } from './generated'
+import { parseBeatArchiveResponse, parseBeatCreateRequest, parseBeatDocument, parseBeatDocuments, parseBeatEasyRequest, parseBeatEasyResponse, parseBeatHumanizeRequest, parseBeatJob, parseBeatJobRequest, parseBeatJobs, parseBeatKits, parseBeatRemoval, parseBeatRenderRemoval, parseBeatRestoreRequest, parseBeatRevisions, parseBeatStoragePreview, parseBeatUpdateRequest, parseBeatVariationRequest } from './generated'
+import type { BeatCreateRequest, BeatEasyRequest, BeatHumanizeRequest, BeatJobRequest, BeatRestoreRequest, BeatUpdateRequest, BeatVariationRequest } from './generated'
 import { parseBeatPresetCatalog, parseBeatPresetCompilation, parseBeatPresetCompileRequest, parseMusicProjectPublication } from './generated'
 import type { BeatPresetCompileRequest } from './generated'
 
@@ -22,6 +22,14 @@ export const compileBeatPreset = (body: BeatPresetCompileRequest, signal?: Abort
   })
 }
 export const createBeat = (body: BeatCreateRequest, signal?: AbortSignal) => apiFetch(base, json(parseBeatCreateRequest(body), signal), parseBeatDocument)
+export function createEasyBeats(body: BeatEasyRequest, signal?: AbortSignal) {
+  const request = parseBeatEasyRequest(body)
+  return apiFetch(`${base}/easy`, json(request, signal), value => {
+    const result = parseBeatEasyResponse(value)
+    if (result.documents.length !== request.count) throw new TypeError('Mismatched easy beats')
+    return result
+  })
+}
 export const getBeat = (beatId: string, signal?: AbortSignal) => apiFetch(path(beatId), { signal }, value => document(value, beatId))
 export const getBeatRevision = (beatId: string, version: number, signal?: AbortSignal) => apiFetch(`${path(beatId)}/revisions/${revision(version)}`, { signal }, value => {
   const result = document(value, beatId)
@@ -45,6 +53,11 @@ export const listBeatRevisions = (beatId: string, signal?: AbortSignal) => apiFe
 export const restoreBeat = (beatId: string, body: BeatRestoreRequest, signal?: AbortSignal) => apiFetch(`${path(beatId)}/restore`, json(parseBeatRestoreRequest(body), signal), value => document(value, beatId))
 export const varyBeat = (beatId: string, body: BeatVariationRequest, signal?: AbortSignal) => apiFetch(`${path(beatId)}/variation`, json(parseBeatVariationRequest(body), signal), value => document(value, beatId))
 export const humanizeBeat = (beatId: string, body: BeatHumanizeRequest, signal?: AbortSignal) => apiFetch(`${path(beatId)}/humanize`, json(parseBeatHumanizeRequest(body), signal), value => document(value, beatId))
+export const removeBeat = (beatId: string, expected: number, signal?: AbortSignal) => apiFetch(`${path(beatId)}/removal?expected_revision=${revision(expected)}`, { method: 'DELETE', signal }, value => {
+  const result = parseBeatRemoval(value)
+  if (result.beat_id !== beatId || !result.removed) throw new TypeError('Mismatched removed beat')
+  return result
+})
 export const archiveBeat = (beatId: string, expected: number, signal?: AbortSignal) => apiFetch(`${path(beatId)}?expected_revision=${revision(expected)}`, { method: 'DELETE', signal }, value => {
   const result = parseBeatArchiveResponse(value)
   if (result.beat_id !== beatId) throw new TypeError('Mismatched archived beat')
@@ -64,6 +77,12 @@ export function renderBeat(beatId: string, body: BeatJobRequest, signal?: AbortS
     return result
   })
 }
+export const listBeatRenders = (signal?: AbortSignal) => apiFetch(`${base}/renders`, { signal }, parseBeatJobs)
+export const removeBeatRender = (jobId: string, signal?: AbortSignal) => apiFetch(`${base}/renders/${id(jobId)}`, { method: 'DELETE', signal }, value => {
+  const result = parseBeatRenderRemoval(value)
+  if (result.render_id !== jobId || !result.removed) throw new TypeError('Mismatched removed render')
+  return result
+})
 export const listBeatJobs = (beatId: string, signal?: AbortSignal) => apiFetch(`${base}/renders?beat_id=${id(beatId)}`, { signal }, value => {
   const result = parseBeatJobs(value)
   if (result.jobs.some(job => job.beat_id !== beatId)) throw new TypeError('Mismatched beat render history')

@@ -6,6 +6,13 @@ share the studio's owned job and GPU admission controls and save completed audio
 into the library. Reloading Music does not abandon an active job. Stable Audio
 3's app integration is instrumental only.
 
+YuE2 weights used by this studio are declared **CC-BY-NC-4.0** on the pinned
+audio.cpp GGUF model card. That declaration restricts commercial use unless
+you have separate permission. The audio.cpp engine code is Apache-2.0 and does
+not clear those weights. SheetSage2 and MuScriptor packages used with YuE2 are
+also declared noncommercial. This record does not review training data,
+compositions, or performer consent.
+
 These integrations remain experimental. Short synthetic train/load/preview runs
 have passed on this M4 Max Mac for Stable Small Music and YuE2
 acoustic adapters. This establishes the tested pipeline, not musical quality or

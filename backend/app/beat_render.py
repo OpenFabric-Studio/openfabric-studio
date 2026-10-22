@@ -18,8 +18,10 @@ import os
 from pathlib import Path
 import shutil
 import stat
+import subprocess
 import struct
 import sys
+import tempfile
 from typing import BinaryIO
 import uuid
 import zipfile
@@ -34,10 +36,13 @@ from .atomic_files import document_lock, read_object, write_object
 from .beat_compile import CompiledBeat, CompiledEvent, compile_events, compiled_events_json, round_half_up
 from .beat_contracts import (BLOCK_FRAMES, MAX_POLYPHONY, BeatContract, BeatDocument, BeatError,
     BeatId, BeatInstrument, BeatInstrumentManifest, BeatJobRequest, BeatKitInfo, BeatRenderManifest,
-    BeatArtifact, BeatErrorCode, BeatRenderWarning, BeatSampleRegion, BeatSha256, canonical_json, manifest_sha256)
+    BeatArtifact, BeatErrorCode, BeatRenderWarning, BeatRole, BeatSampleRegion, BeatSha256, canonical_json, manifest_sha256)
 from .beat_midi import write_midi
+from .beat_hits import groove_names, hits_available, render_hits
+from .beat_soundbank import ArrangementNote, render_soundbank, soundbank_available
 from .export_provenance_contracts import MusicComponentEvidence, MusicEvidence, ProvenanceComponent
-from .module_contracts import ModuleLicenseDeclaration
+from .module_contracts import (LicenseCopyleft, LicenseRedistribution, LicenseRestriction,
+    ModuleComponentIdentity, ModuleLicenseDeclaration, ModuleLicenseEvidence)
 from .music_evidence import shareable_music_evidence
 
 RATE = 48000
@@ -138,6 +143,315 @@ def _normalize_wav(stream: BinaryIO) -> None:
         stream.seek(start + length + length % 2)
     stream.flush()
     os.fsync(stream.fileno())
+
+
+_GM_NOTES = {'kick': 36, 'snare': 38, 'closed-hat': 42, 'open-hat': 46, 'clap': 39, 'rim': 37, 'tom': 45, 'shaker': 70, 'tone': 60}
+_GM_BANK = Path('/System/Library/Components/CoreAudio.component/Contents/Resources/gs_instruments.dls')
+
+
+_gm_prepare_stamp: float | None = None
+
+
+def _gm_script() -> Path:
+    return Path(__file__).resolve().parents[1] / 'scripts' / 'gm_drum_render.swift'
+
+
+def _gm_binary_path() -> Path:
+    return db.DATA_DIR / 'bin' / 'openfabric-gm-drum-render'
+
+
+def _gm_known_good(binary: Path, script: Path) -> bool:
+    """Accept only a private binary this user owns. A pre-existing temp path is never run."""
+    try:
+        if binary.is_symlink() or not binary.is_file():
+            return False
+        info = binary.stat()
+        script_info = script.stat()
+        if info.st_uid != os.getuid() or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH) or not info.st_mode & stat.S_IXUSR:
+            return False
+        return info.st_mtime >= script_info.st_mtime
+    except OSError:
+        return False
+
+
+def _gm_binary() -> Path:
+    script = _gm_script()
+    if not script.is_file():
+        raise BeatError('beat_worker_failed')
+    binary = _gm_binary_path()
+    if _gm_known_good(binary, script):
+        return binary
+    directory = binary.parent
+    directory.mkdir(parents=True, exist_ok=True)
+    temporary: Path | None = None
+    try:
+        descriptor, name = tempfile.mkstemp(prefix='.gm-drum-', dir=directory)
+        os.close(descriptor)
+        temporary = Path(name)
+        completed = subprocess.run(['swiftc', '-O', '-o', str(temporary), str(script)],
+            capture_output=True, timeout=180, check=False)
+        if completed.returncode != 0 or not temporary.is_file() or temporary.is_symlink():
+            raise BeatError('beat_worker_failed')
+        os.chmod(temporary, 0o755)
+        temporary.replace(binary)
+        temporary = None
+    except FileNotFoundError as exc:
+        raise BeatError('beat_worker_failed') from exc
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+    if not _gm_known_good(binary, script):
+        raise BeatError('beat_worker_failed')
+    return binary
+
+
+def system_drums_available() -> bool:
+    """True only after the Mac system bank and a known-good helper binary both exist."""
+    global _gm_prepare_stamp
+    if sys.platform != 'darwin' or not _GM_BANK.is_file():
+        return False
+    script = _gm_script()
+    if not script.is_file():
+        return False
+    binary = _gm_binary_path()
+    if _gm_known_good(binary, script):
+        return True
+    try:
+        stamp = script.stat().st_mtime
+    except OSError:
+        return False
+    if _gm_prepare_stamp == stamp:
+        return False
+    try:
+        _gm_binary()
+    except (OSError, subprocess.TimeoutExpired, BeatError):
+        _gm_prepare_stamp = stamp
+        return False
+    return _gm_known_good(binary, script)
+
+
+def _render_gm(frames: int, files: list[dict[str, object]]) -> dict[str, NDArray[np.float32]]:
+    paths = {str(item['path']): item['path'] for item in files}
+    completed = subprocess.run([str(_gm_binary())], input=json.dumps({'frames': frames, 'files': files}).encode(),
+        capture_output=True, timeout=max(120, frames // RATE), check=False)
+    if completed.returncode != 0:
+        raise BeatError('beat_worker_failed')
+    rendered: dict[str, NDArray[np.float32]] = {}
+    for key, raw_path in paths.items():
+        path = Path(str(raw_path))
+        data, rate = sf.read(path, dtype='float32', always_2d=True)
+        if rate != RATE or data.shape[1] not in (1, 2) or len(data) != frames:
+            raise BeatError('beat_worker_failed')
+        rendered[key] = data
+    return rendered
+
+
+def _arranged_style(version: str) -> str | None:
+    if version.startswith('beat-') and version.endswith('-v1') and version != 'beat-render-v1':
+        return version.removeprefix('beat-').removesuffix('-v1')
+    return None
+
+
+def _shift_note(note: int, semitones: int, low: int, high: int) -> int:
+    value = note + semitones
+    while value < low:
+        value += 12
+    while value > high:
+        value -= 12
+    return value
+
+
+@dataclass(frozen=True)
+class StylePalette:
+    drum_kit: int
+    bass_bank: int
+    bass_program: int
+    keys_bank: int
+    keys_program: int
+    progressions: tuple[tuple[tuple[int, tuple[int, ...]], ...], ...]
+    bass_lines: tuple[tuple[tuple[float, int, int, float], ...], ...]
+    chord_beats: tuple[float, ...]
+    chord_gate: float
+
+
+def style_palette(style: str, swing: float) -> StylePalette:
+    """GeneralUser GS program numbers for one style. Straight hip hop uses the 808 kit."""
+    minor = (
+        ((33, (57, 60, 64)), (29, (53, 57, 60)), (36, (48, 52, 55)), (31, (55, 59, 62))),
+        ((33, (57, 60, 64)), (31, (55, 59, 62)), (29, (53, 57, 60)), (28, (52, 55, 59))),
+    )
+    if style == 'hiphop' and swing <= 0.5:
+        return StylePalette(25, 0, 38, 0, 7, minor, (
+            ((0, 0, 112, 1.5), (2.5, 0, 96, 1.1), (3.5, 12, 78, 0.4)),
+            ((0, 0, 114, 1.2), (1.5, -12, 72, 0.35), (2.5, 7, 100, 1.0)),
+        ), (0, 2.5), 0.16)
+    if style == 'rnb':
+        return StylePalette(8, 0, 35, 8, 4, (
+            ((38, (57, 62, 65)), (36, (55, 60, 64)), (33, (57, 60, 64)), (31, (55, 59, 62))),
+            ((33, (57, 60, 64)), (40, (59, 64, 67)), (36, (55, 60, 64)), (38, (57, 62, 65))),
+        ), (
+            ((0, 0, 96, 0.9), (1.5, 3, 74, 0.4), (3, 7, 82, 0.55)),
+            ((0, 0, 98, 0.6), (2, 12, 70, 0.45), (3, 10, 78, 0.5)),
+        ), (0, 2), 0.85)
+    if style == 'pop':
+        return StylePalette(0, 0, 33, 0, 0, (
+            ((36, (48, 52, 55)), (43, (55, 59, 62)), (33, (57, 60, 64)), (29, (53, 57, 60))),
+        ), (
+            ((0, 0, 102, 0.4), (2, 7, 88, 0.35), (2.5, 12, 76, 0.25)),
+            ((0, 0, 104, 0.35), (1.5, 0, 80, 0.25), (2.5, 7, 86, 0.3), (3.5, 12, 72, 0.2)),
+        ), (0, 2), 0.8)
+    if style == 'rock':
+        return StylePalette(16, 0, 34, 0, 30, (
+            ((40, (40, 47, 52)), (45, (45, 52, 57)), (35, (35, 42, 47)), (38, (38, 45, 50))),
+        ), (
+            ((0, 0, 112, 0.4), (2, 0, 100, 0.35), (3, 7, 86, 0.3)),
+            ((0, 0, 114, 0.28), (1, 0, 90, 0.22), (2, 7, 100, 0.3), (3, 0, 88, 0.25)),
+        ), (0, 2), 0.4)
+    if style == 'house':
+        return StylePalette(26, 11, 38, 8, 5, minor, (
+            ((0.5, 0, 104, 0.32), (1.5, 0, 96, 0.32), (2.5, 12, 100, 0.32), (3.5, 7, 90, 0.28)),
+            ((0.5, 0, 106, 0.3), (1.5, 7, 92, 0.28), (2.5, 0, 100, 0.3), (3.5, 12, 88, 0.28)),
+        ), (0, 2), 0.7)
+    if style == 'reggae':
+        return StylePalette(0, 0, 33, 0, 16, minor, (
+            ((0, 0, 108, 0.65), (2.75, 7, 92, 0.4)),
+            ((0, 0, 110, 0.5), (2, 12, 78, 0.25), (2.75, 0, 96, 0.4)),
+        ), (1.5, 3.5), 0.2)
+    if style == 'latin':
+        return StylePalette(0, 0, 32, 0, 0, minor, (
+            ((0, 0, 96, 0.22), (2.5, 0, 104, 0.28), (3.5, 7, 88, 0.22)),
+            ((0, 7, 90, 0.2), (2.5, 0, 104, 0.26), (3.25, 3, 80, 0.18), (3.75, 7, 86, 0.18)),
+        ), (0.5, 1.5, 2.5, 3.5), 0.16)
+    return StylePalette(8, 0, 33, 8, 4, minor, (
+        ((0, 0, 104, 0.7), (2, 0, 90, 0.45), (2.75, 7, 78, 0.3), (3.5, 0, 84, 0.35)),
+        ((0, 0, 106, 0.55), (1.5, 12, 80, 0.3), (2.5, 7, 88, 0.4), (3.25, 10, 74, 0.25)),
+    ), (0, 2), 0.75)
+
+
+def _arrangement_notes(compiled: CompiledBeat, document: BeatDocument, palette: StylePalette) -> list[ArrangementNote]:
+    notes: list[ArrangementNote] = []
+    for event in compiled.events:
+        note = _GM_NOTES.get(event.instrument_id)
+        if note is None:
+            continue
+        notes.append(ArrangementNote(note, max(1, min(127, event.velocity)), event.onset_frame, max(1, event.gate_frames),
+            9, palette.drum_kit, 0))
+    progression = palette.progressions[(document.seed // 3) % len(palette.progressions)]
+    line = palette.bass_lines[(document.seed // 5) % len(palette.bass_lines)]
+    transpose = (0, 5, 7, 2, 10, 3)[document.seed % 6]
+    bar = RATE * 60.0 / document.bpm * 4
+    beat = bar / 4
+    total_bars = max(1, int(round(compiled.duration_frames / bar)))
+    for index in range(total_bars):
+        root, chord = progression[index % len(progression)]
+        origin = int(round(index * bar))
+        bass_root = _shift_note(root, transpose, 28, 52)
+        voiced = [_shift_note(tone, transpose, 48, 76) for tone in chord]
+        for _ in range((index + document.seed) % 3):
+            voiced.append(_shift_note(voiced.pop(0), 12, 48, 84))
+        for position, interval, velocity, gate_beats in line:
+            notes.append(ArrangementNote(_shift_note(bass_root + interval, 0, 28, 64), velocity,
+                origin + int(beat * position), max(1, int(beat * gate_beats)), 0, palette.bass_program, palette.bass_bank))
+        for position in palette.chord_beats:
+            for tone in voiced:
+                notes.append(ArrangementNote(tone, 62 if position < 1 else 48, origin + int(beat * position),
+                    max(1, int(beat * palette.chord_gate)), 1, palette.keys_program, palette.keys_bank))
+    return notes
+
+
+def _render_system_arrangement(frames: int, notes: list[ArrangementNote]) -> NDArray[np.float32]:
+    """Mac system bank fallback. Percussion and melodic banks stay whole; kits are not switched."""
+    hits: list[dict[str, int]] = []
+    for note in notes:
+        hits.append({'note': note.note, 'velocity': note.velocity, 'frame': note.frame, 'gate': note.gate,
+            'channel': note.channel, 'program': 0 if note.channel == 9 else note.program,
+            'bankMSB': 0x78 if note.channel == 9 else 0x79})
+    with tempfile.TemporaryDirectory() as directory:
+        mix_path = Path(directory) / 'mix.wav'
+        keys_path = Path(directory) / 'keys.wav'
+        _render_gm(frames, [
+            {'path': str(mix_path), 'hits': [hit for hit in hits if hit['channel'] != 1]},
+            {'path': str(keys_path), 'hits': [hit for hit in hits if hit['channel'] == 1]},
+        ])
+        bed = sf.read(mix_path, dtype='float32', always_2d=True)[0]
+        keys = sf.read(keys_path, dtype='float32', always_2d=True)[0]
+    room = np.zeros_like(keys)
+    for channel, delay_s in ((0, 0.07), (1, 0.11)):
+        delay = int(delay_s * RATE)
+        if delay < len(keys):
+            room[delay:, channel] += keys[:-delay, channel] * np.float32(0.28)
+    mixed = bed + keys * np.float32(0.85) + room
+    peak = float(np.max(np.abs(mixed))) if len(mixed) else 0.0
+    if peak > 0.9:
+        mixed *= np.float32(0.9 / peak)
+    return mixed
+
+
+def _fit_arrangement(audio: NDArray[np.float32], frames: int) -> NDArray[np.float32]:
+    if len(audio) < frames:
+        audio = np.concatenate((audio, np.zeros((frames - len(audio), audio.shape[1]), dtype=np.float32)))
+    elif len(audio) > frames:
+        audio = np.array(audio[:frames], dtype=np.float32, copy=True)
+        fade = min(len(audio), int(RATE * 0.02))
+        if fade:
+            audio[-fade:] *= np.linspace(1.0, 0.0, fade, dtype=np.float32)[:, None]
+    return audio
+
+
+def _style_arrangement(compiled: CompiledBeat, document: BeatDocument) -> NDArray[np.float32]:
+    """Drums and bass for the saved style. Recorded hits win over the General MIDI bank."""
+    style = _arranged_style(document.renderer_version) or 'hiphop'
+    notes = _arrangement_notes(compiled, document, style_palette(style, document.global_swing))
+    if hits_available():
+        return render_hits(compiled.duration_frames, notes, style, document.global_swing, document.seed,
+            bpm=document.bpm, sample_rate=RATE)
+    if soundbank_available():
+        return render_soundbank(compiled.duration_frames, notes, document.bpm, sample_rate=RATE)
+    return _render_system_arrangement(compiled.duration_frames, notes)
+
+
+def system_drum_samples(asset_ids: list[str]) -> dict[str, NDArray[np.float32]]:
+    """One hit of each drum from the Mac system General MIDI bank. Not redistributed."""
+    frames = RATE * 2
+    files: list[dict[str, object]] = []
+    paths: dict[str, Path] = {}
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        for asset_id in asset_ids:
+            note = _GM_NOTES.get(asset_id)
+            if note is None:
+                continue
+            path = root / (asset_id + '.wav')
+            paths[asset_id] = path
+            files.append({'path': str(path), 'hits': [{'note': note, 'velocity': 100, 'frame': 0, 'gate': frames - 1}]})
+        if not files:
+            return {}
+        completed = subprocess.run([str(_gm_binary())], input=json.dumps({'frames': frames, 'files': files}).encode(),
+            capture_output=True, timeout=120, check=False)
+        if completed.returncode != 0:
+            raise BeatError('beat_worker_failed')
+        rendered: dict[str, NDArray[np.float32]] = {}
+        for asset_id, path in paths.items():
+            data, rate = sf.read(path, dtype='float32', always_2d=True)
+            if rate != RATE or data.shape[1] not in (1, 2):
+                raise BeatError('beat_worker_failed')
+            peak = float(np.max(np.abs(data))) if len(data) else 0.0
+            if peak > 0:
+                data *= np.float32(0.45 / peak)
+            rendered[asset_id] = data
+        return rendered
+
+
+def audible_wav(path: Path) -> bytes:
+    """Browsers misread 32-bit float WAVs as noise. Playback and download use 16-bit PCM."""
+    info = sf.info(path)
+    if info.format != 'WAV' or info.subtype != 'FLOAT':
+        return path.read_bytes()
+    data, rate = sf.read(path, dtype='float32', always_2d=True)
+    clipped = np.clip(data, -1.0, 1.0)
+    with tempfile.NamedTemporaryFile(suffix='.wav') as handle:
+        sf.write(handle.name, clipped, rate, format='WAV', subtype='PCM_16')
+        return Path(handle.name).read_bytes()
 
 
 def _validate_sample(path: Path, region: BeatSampleRegion) -> None:
@@ -246,32 +560,112 @@ def import_kit(manifest: BeatInstrumentManifest, archive: BinaryIO) -> BeatKitIn
         shutil.rmtree(temporary, ignore_errors=True)
 
 
+def _noise(count: int, seed: int) -> np.ndarray:
+    state = np.arange(count, dtype=np.uint64) + np.uint64(seed)
+    values = (state * np.uint64(1664525) + np.uint64(1013904223)) & np.uint64(0xFFFFFFFF)
+    return values.astype(np.float64) / 2147483647.5 - 1.0
+
+
+def _lowpass(values: np.ndarray, cutoff_hz: float) -> np.ndarray:
+    coefficient = 1 - math.exp(-2 * math.pi * cutoff_hz / RATE)
+    output: np.ndarray = np.empty(len(values), dtype=np.float64)
+    state = 0.0
+    for index, sample in enumerate(values):
+        state += coefficient * (float(sample) - state)
+        output[index] = state
+    return output
+
+
+def _band_noise(count: int, seed: int, low_hz: float, high_hz: float) -> np.ndarray:
+    white = _noise(count, seed)
+    high = _lowpass(_lowpass(white, high_hz), high_hz)
+    low = _lowpass(_lowpass(white, low_hz), low_hz)
+    result: np.ndarray = high - low
+    return result
+
+
+def _shaped(signal: np.ndarray) -> np.ndarray:
+    """Start and end at silence, and leave room for several drums to play together."""
+    count = len(signal)
+    window = np.ones(count, dtype=np.float64)
+    attack = min(count, round(RATE * 0.0015))
+    release = min(count, max(attack + 1, round(RATE * 0.012)))
+    if attack:
+        window[:attack] *= np.linspace(0, 1, attack, endpoint=False)
+    window[-release:] *= np.linspace(1, 0, release)
+    window[0] = 0
+    window[-1] = 0
+    return signal * window * 0.2
+
+
+def _starter_signal(asset: str, duration: float) -> np.ndarray:
+    """Drum-machine synthesis. Band-limited noise, not full-scale digital crackle."""
+    count = round(RATE * duration)
+    t = np.arange(count, dtype=np.float64) / RATE
+    seed = sum(ord(character) for character in asset) + 17
+    noise = _band_noise(count, seed, 180, 7000)
+    if asset == 'kick':
+        frequency = 46 + 170 * np.exp(-t * 14)
+        body = np.sin(2 * np.pi * np.cumsum(frequency) / RATE) * np.exp(-t * 3.2)
+        click = _band_noise(count, seed + 3, 600, 2500) * np.exp(-t * 180)
+        return _shaped(np.tanh(0.9 * body + 0.12 * click))
+    if asset == 'tom':
+        frequency = 90 + 140 * np.exp(-t * 16)
+        body = np.sin(2 * np.pi * np.cumsum(frequency) / RATE) * np.exp(-t * 9)
+        return _shaped(np.tanh(body + 0.08 * noise * np.exp(-t * 40)))
+    if asset == 'snare':
+        tone = np.sin(2 * np.pi * 186 * t) * np.exp(-t * 28)
+        return _shaped(np.tanh(0.45 * tone + 0.7 * noise * np.exp(-t * 14)))
+    if asset == 'clap':
+        bursts = np.zeros(count, dtype=np.float64)
+        ramp = round(RATE * 0.003)
+        for start in (0, round(RATE * 0.011), round(RATE * 0.023)):
+            piece = noise[start:] * np.exp(-(t[start:] - t[start]) * 40)
+            piece[:ramp] *= np.linspace(0, 1, ramp, endpoint=False)
+            bursts[start:] += piece
+        return _shaped(np.tanh(0.55 * bursts))
+    if asset == 'rim':
+        click = np.sin(2 * np.pi * 740 * t) * np.exp(-t * 70)
+        return _shaped(np.tanh(0.6 * click + 0.2 * _band_noise(count, seed, 1000, 5000) * np.exp(-t * 90)))
+    high = _band_noise(count, seed, 4000, 11000)
+    decay = 50 if asset == 'closed-hat' else 8 if asset == 'open-hat' else 18
+    return _shaped(np.tanh(0.8 * high * np.exp(-t * decay)))
+
+
+def _tone_signal(duration: float) -> np.ndarray:
+    count = round(RATE * duration)
+    t = np.arange(count, dtype=np.float64) / RATE
+    fundamental = 261.6255653005986
+    harmonics = np.sin(2 * np.pi * fundamental * t) + 0.22 * np.sin(4 * np.pi * fundamental * t) + 0.06 * np.sin(6 * np.pi * fundamental * t)
+    breath = _band_noise(count, 60, 800, 4000) * np.exp(-t * 50)
+    return _shaped(np.tanh(harmonics * np.exp(-t * 2.8) + 0.05 * breath))
+
+
 def _procedural() -> None:
     """General app-owned synthesis, without claims of regional authenticity."""
     catalog = _contained(_kits() / 'catalog.json')
     with document_lock(catalog):
         values = read_object(catalog) if catalog.exists() else {}
-        if 'procedural-core' in values:
-            return
+        current = values.get('procedural-core')
+        if isinstance(current, str):
+            try:
+                installed = read_object(_contained(_kits() / current / 'manifest.json'))
+            except (OSError, ValueError):
+                installed = {}
+            if isinstance(installed, dict) and installed.get('revision') == 'beat-procedural-v4':
+                return
         temporary = _kits() / ('.procedural-' + uuid.uuid4().hex)
         temporary.mkdir()
         instruments: list[BeatInstrument] = []
-        definitions = [('kick', 'Kick', 36, .30), ('snare', 'Snare', 38, .22),
-            ('closed-hat', 'Closed hat', 42, .07), ('open-hat', 'Open hat', 46, .40),
-            ('clap', 'Clap', 39, .16), ('rim', 'Rim', 37, .06),
-            ('tom', 'Tom', 45, .24), ('shaker', 'Shaker', 70, .10)]
+        definitions = [('kick', 'Kick', 36, 1.1, 'drum'), ('snare', 'Snare', 38, .35, 'drum'),
+            ('closed-hat', 'Closed hat', 42, .12, 'drum'), ('open-hat', 'Open hat', 46, .55, 'drum'),
+            ('clap', 'Clap', 39, .28, 'drum'), ('rim', 'Rim', 37, .08, 'drum'),
+            ('tom', 'Tom', 45, .40, 'drum'), ('shaker', 'Shaker', 70, .18, 'drum'),
+            ('tone', 'Tone', 60, .80, 'pitched')]
         try:
-            for index, (asset, label, note, duration) in enumerate(definitions):
-                t = np.arange(round(RATE * duration), dtype=np.float64) / RATE
-                if asset in ('kick', 'tom'):
-                    phase = 2 * np.pi * (45 * t + (80 if asset == 'kick' else 160) * .04 * (1 - np.exp(-t / .04)))
-                    signal = .65 * np.sin(phase) * np.exp(-t * 22)
-                else:
-                    frequencies = [1871 + 113 * index, 3271 + 127 * index, 5147 + 109 * index]
-                    signal = np.zeros(len(t), dtype=np.float64)
-                    for frequency in frequencies:
-                        signal += np.sin(2 * np.pi * frequency * t) / 8
-                    signal *= np.exp(-t * (7 / duration))
+            for asset, label, note, duration, voice in definitions:
+                role: BeatRole = 'pitched' if voice == 'pitched' else 'drum'
+                signal = _tone_signal(duration) if role == 'pitched' else _starter_signal(asset, duration)
                 path = temporary / _asset_name(asset)
                 with path.open('x+b') as handle:
                     with sf.SoundFile(handle.fileno(), 'w', samplerate=RATE, channels=1,
@@ -285,10 +679,11 @@ def _procedural() -> None:
                 region = BeatSampleRegion(region_id=asset, asset_id=asset,
                     sha256=export_provenance.digest(path), byte_size=path.stat().st_size,
                     sample_rate_hz=RATE, channels=1, frames=len(signal), root_note_midi=note,
-                    choke_group='hi-hat' if asset in ('open-hat', 'closed-hat') else None,
+                    note_min=36 if role == 'pitched' else 0, note_max=84 if role == 'pitched' else 127,
+                    attack_ms=0, choke_group='hi-hat' if asset in ('open-hat', 'closed-hat') else None,
                     terms=terms, attribution='OpenFabric Studio procedural synthesis; general starter kit, not a regional instrument recording.')
-                instruments.append(BeatInstrument(instrument_id=asset, label=label, role='drum', midi_note=note, regions=[region]))
-            manifest = BeatInstrumentManifest(kit_id='procedural-core', revision='beat-procedural-v1', instruments=instruments)
+                instruments.append(BeatInstrument(instrument_id=asset, label=label, role=role, pitched=role == 'pitched', midi_note=note, regions=[region]))
+            manifest = BeatInstrumentManifest(kit_id='procedural-core', revision='beat-procedural-v4', instruments=instruments)
             _bytes(temporary / 'manifest.json', canonical_json(manifest))
             destination = _kit_directory(manifest)
             if not destination.exists():
@@ -438,6 +833,38 @@ def sample_evidence(kit: BeatInstrumentManifest, compiled: CompiledBeat) -> Musi
         public_attributions=attributions))
 
 
+def _declared_component(component_id: str, *, restriction: LicenseRestriction,
+        redistribution: LicenseRedistribution, copyleft: LicenseCopyleft,
+        declared_license: str | None, source_url: str | None, filename: str | None) -> MusicComponentEvidence:
+    evidence = [ModuleLicenseEvidence(kind='publisher_terms' if source_url else 'unavailable',
+        source_url=source_url, observed_at='2026-10-19', reviewer='public source observation')]
+    identities = [ModuleComponentIdentity(filename=filename)] if filename else []
+    return MusicComponentEvidence(component_id=component_id, scope='samples', restriction=restriction,
+        redistribution=redistribution, copyleft=copyleft, declared_license=declared_license,
+        source_url=source_url, evidence=evidence, identities=identities)
+
+
+def arrangement_evidence(kind: str, groove: list[str]) -> MusicEvidence:
+    """Evidence for the mix that was actually written. Kit-sample terms do not describe a replaced arrangement."""
+    if kind == 'hits':
+        deed = 'https://creativecommons.org/publicdomain/zero/1.0/'
+        names = ['cc0-acoustic-drums', *groove]
+        components = [_declared_component('beat-hit:' + name, restriction='unrestricted_declared',
+            redistribution='declared_allowed', copyleft='none_declared', declared_license='CC0-1.0',
+            source_url=deed, filename=name + '.flac') for name in names]
+        return shareable_music_evidence(MusicEvidence(components=components, lineage_complete=True,
+            public_attributions=['Creative Commons Zero drum recordings. Item hashes stay with the installed kit.']))
+    if kind == 'soundbank':
+        component = _declared_component('generaluser-gs', restriction='unknown', redistribution='bank_only',
+            copyleft='unknown', declared_license=None, source_url=None, filename='GeneralUser-GS.sf2')
+        return shareable_music_evidence(MusicEvidence(components=[component], lineage_complete=True,
+            public_attributions=['GeneralUser GS was rendered as a whole SoundFont and was not extracted into the kit.']))
+    component = _declared_component('mac-system-gs-dls', restriction='unknown', redistribution='forbidden',
+        copyleft='unknown', declared_license=None, source_url=None, filename=None)
+    return shareable_music_evidence(MusicEvidence(components=[component], lineage_complete=True,
+        public_attributions=['The Mac system General MIDI DLS bank was used and is not redistributed.']))
+
+
 def render(document: BeatDocument, request: BeatJobRequest, kit: BeatInstrumentManifest,
     render_id: str, output_dir: Path, *, cancelled: Callable[[], bool] = lambda: False,
     progress: Callable[[int, int], None] = lambda _done, _total: None,
@@ -464,6 +891,11 @@ def render(document: BeatDocument, request: BeatJobRequest, kit: BeatInstrumentM
             path = (sample_resolver or resolve_sample)(kit, region.asset_id)
             _validate_sample(path, region)
             samples[region.asset_id] = sf.read(path, dtype='float32', always_2d=True)[0]
+    if kit.kit_id == 'procedural-core' and system_drums_available():
+        try:
+            samples.update(system_drum_samples(list(samples)))
+        except (OSError, subprocess.TimeoutExpired, BeatError):
+            pass
     lanes = [lane.lane_id for lane in document.patterns[0].lanes]
     paths = [output_dir / 'mix.wav', *[output_dir / ('stem-' + hashlib.sha256(lane.encode()).hexdigest()[:20] + '.wav') for lane in lanes]]
     temporary = [path.with_suffix('.partial.wav') for path in paths]
@@ -520,6 +952,32 @@ def render(document: BeatDocument, request: BeatJobRequest, kit: BeatInstrumentM
             audio_stack.close()
             for handle in handles:
                 _normalize_wav(handle)
+        arrangement_kind: str | None = None
+        groove: list[str] = []
+        style = _arranged_style(document.renderer_version)
+        if style is not None and (hits_available() or soundbank_available() or system_drums_available()):
+            kind = 'hits' if hits_available() else 'soundbank' if soundbank_available() else 'system'
+            try:
+                fitted = _fit_arrangement(_style_arrangement(compiled, document), cursor)
+            except (OSError, subprocess.TimeoutExpired, BeatError):
+                if kind != 'system':
+                    raise
+            else:
+                if fitted.shape != (cursor, 2):
+                    raise BeatError('beat_worker_failed')
+                silence = np.zeros((cursor, 2), dtype=np.float32)
+                sf.write(temporary[0], fitted, RATE, subtype='FLOAT', format='WAV')
+                if len(temporary) > 1:
+                    sf.write(temporary[1], fitted, RATE, subtype='FLOAT', format='WAV')
+                for path in temporary[2:]:
+                    sf.write(path, silence, RATE, subtype='FLOAT', format='WAV')
+                peak = float(np.max(np.abs(fitted))) if cursor else 0.0
+                arrangement_kind = kind
+                if kind == 'hits':
+                    groove = groove_names(style)
+                    evidence = arrangement_evidence(kind, groove)
+        if arrangement_kind in ('soundbank', 'system'):
+            evidence = arrangement_evidence(arrangement_kind, [])
         if cancelled():
             raise BeatError('beat_cancelled')
         for source, destination in zip(temporary, paths, strict=True):
@@ -552,13 +1010,26 @@ def render(document: BeatDocument, request: BeatJobRequest, kit: BeatInstrumentM
         components = [ProvenanceComponent(role='audio', content_origin='unknown', source_id='beat:' + document.id,
             source_sha256=artifacts[0].sha256, engine='beat_cpu_sampler', model_id=document.renderer_version,
             music_evidence=evidence)]
-        for asset_id in sorted(samples):
-            event = used_events[asset_id]
-            components.append(ProvenanceComponent(role='conditioning_reference', content_origin='unknown',
-                source_id='sample:' + hashlib.sha256(asset_id.encode()).hexdigest(), source_sha256=event.sample_sha256))
-        proof = export_provenance.manifest(render_id, 'track_audio', paths[0], components,
-            transformations=['Deterministic CPU sample scheduling; equal-power pan; explicit lane and sample gains; master gain 1; no limiter.',
-                'Recorded sample terms are declarations, not verification of source rights.'])
+        if arrangement_kind is None:
+            for asset_id in sorted(samples):
+                event = used_events[asset_id]
+                components.append(ProvenanceComponent(role='conditioning_reference', content_origin='unknown',
+                    source_id='sample:' + hashlib.sha256(asset_id.encode()).hexdigest(), source_sha256=event.sample_sha256))
+        if arrangement_kind is None:
+            transformations = ['Deterministic CPU sample scheduling; equal-power pan; explicit lane and sample gains; master gain 1; no limiter.']
+        else:
+            transformations = ['The delivered mix is the style arrangement. Editor lanes sum to that mix: the first stem holds it and the other stems are silent.']
+        transformations.append('Recorded sample terms are declarations, not verification of source rights.')
+        if arrangement_kind == 'hits' and groove:
+            transformations.append('Style arrangement uses Creative Commons Zero acoustic drum recordings plus optional recordings: '
+                + ', '.join(groove) + '. General MIDI was not used for this mix.')
+        elif arrangement_kind == 'hits':
+            transformations.append('Style arrangement uses Creative Commons Zero acoustic drum recordings. Synth bass, electronic ticks, and General MIDI were not used for this mix.')
+        elif arrangement_kind == 'soundbank':
+            transformations.append('Style arrangement rendered by FluidSynth from GeneralUser GS as a whole SoundFont. Samples were not extracted into the kit.')
+        elif arrangement_kind == 'system':
+            transformations.append('Style arrangement rendered from the Mac system General MIDI DLS bank. Kit samples and Creative Commons Zero hits were not used for this mix.')
+        proof = export_provenance.manifest(render_id, 'track_audio', paths[0], components, transformations=transformations)
         if document.preset_origin is not None:
             origin = document.preset_origin
             proof.transformations.append('Unverified preset candidate metadata: ' + origin.preset_id +

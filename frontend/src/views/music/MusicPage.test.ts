@@ -46,22 +46,36 @@ function modelButton(node: HTMLElement, id: ModelId): HTMLButtonElement {
   return button
 }
 
-it('opens the queue at Music without automatically starting an engine', async () => {
+it('opens the queue without replacing the model list and survives blocked storage', async () => {
+  const blocked = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => { throw new Error('blocked') })
+  vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('blocked') })
+  const { node, router } = await mount('/music/queue')
+  expect(router.currentRoute.value.name).toBe('music-queue')
+  expect(node.textContent).toContain('Create & queue')
+  expect(node.querySelector('.music-apple')?.classList.contains('menu-collapsed')).toBe(false)
+  const hide = [...node.querySelectorAll('button')].find(item => item.textContent?.trim() === 'Hide menu')
+  if (!hide) throw new Error('Missing menu toggle')
+  hide.click(); await settle()
+  expect(node.querySelector('.music-apple')?.classList.contains('menu-collapsed')).toBe(true)
+  await router.push('/music'); await settle()
+  expect(node.querySelector('h1')?.textContent).toBe('Create songs')
+  blocked.mockRestore()
+})
+it('opens the model list at Music without automatically starting an engine', async () => {
   const { node } = await mount('/music')
-  expect(node.querySelector('h1')?.textContent).toBe('Music')
+  expect(node.querySelector('h1')?.textContent).toBe('Create songs')
   expect(modelButton(node, 'ace_step').getAttribute('aria-pressed')).toBe('false')
   expect(modelButton(node, 'yue2').getAttribute('aria-pressed')).toBe('false')
   expect(node.textContent).toContain('starts it and stops the other music engine')
-  expect(node.textContent).toContain('Create & queue')
-  expect(node.querySelector('details')?.open).toBe(false)
-  expect(node.querySelector('details summary')?.textContent).toContain('Advanced generators')
+  expect(node.textContent).not.toContain('Song queue')
+  expect(node.textContent).not.toContain('Create & queue')
   expect(api.switchModel).not.toHaveBeenCalled()
 })
-it('keeps Music on the queue when a model is already active', async () => {
+it('keeps Music on the model list when a model is already active', async () => {
   const { node, router } = await mount('/music', 'yue2')
   expect(router.currentRoute.value.name).toBe('music')
   expect(modelButton(node, 'yue2').getAttribute('aria-pressed')).toBe('false')
-  expect(node.textContent).toContain('Create & queue')
+  expect(node.textContent).not.toContain('Song queue')
   expect(api.switchModel).not.toHaveBeenCalled()
 })
 it('switches the model through an explicit selection and preserves the Music selector', async () => {

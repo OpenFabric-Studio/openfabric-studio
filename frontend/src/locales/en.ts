@@ -863,6 +863,7 @@ voiceProfiles: {
     },
   },
   yueGen: {
+    weights: 'YuE2 weights are declared CC-BY-NC-4.0. They are not cleared for commercial use.',
     submit: '✨ Create music',
     submitting: 'Submitting…',
     enterLyrics: 'Enter the lyrics.',

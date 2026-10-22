@@ -57,6 +57,27 @@ class BeatJobsTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(str(self.root), complete.model_dump_json())
         self.assertEqual(await beat_jobs.start(self.request), complete)
 
+    async def test_finished_render_can_be_removed_and_a_live_one_cannot(self) -> None:
+        waiting = asyncio.Event()
+        async def hold_output(*args: object, **kwargs: object) -> bytes:
+            await waiting.wait()
+            return b''
+        with patch.object(beat_jobs, 'read_owned_output', side_effect=hold_output):
+            job = await beat_jobs.start(self.request)
+            async with asyncio.timeout(10):
+                while job.id not in beat_jobs._processes:
+                    await asyncio.sleep(.01)
+            with self.assertRaises(BeatError) as live:
+                await beat_jobs.remove(job.id)
+            self.assertEqual(live.exception.code, 'beat_render_busy')
+            await beat_jobs.cancel(job.id)
+        self.assertEqual(beat_jobs.get(job.id).status, 'cancelled')
+        await beat_jobs.remove(job.id)
+        with self.assertRaises(BeatError) as missing:
+            beat_jobs.get(job.id)
+        self.assertEqual(missing.exception.code, 'beat_job_not_found')
+        self.assertFalse(beat_render.workspace(job.id).exists())
+
     async def test_running_cancel_drains_real_supervisor_before_releasing_owner(self) -> None:
         waiting = asyncio.Event()
         async def hold_output(*args, **kwargs):
@@ -120,8 +141,8 @@ class BeatJobsTests(unittest.IsolatedAsyncioTestCase):
         self.document.patterns[0].lanes[3].steps[:] = [BeatStep(index=15)]
         changed = beat_store.update(self.document.id, 0, self.document)
         estimate = await beat_jobs.preview(self.request.model_copy(update={'expected_revision': changed.revision}))
-        self.assertEqual(estimate.frames, 109200)
-        self.assertAlmostEqual(estimate.duration_sec, 2.275)
+        self.assertEqual(estimate.frames, 116400)
+        self.assertAlmostEqual(estimate.duration_sec, 2.425)
 
     async def test_revision_disk_recheck_and_idempotency_never_spawn_invalid_jobs(self) -> None:
         beat_store.update(self.document.id, 0, self.document.model_copy(update={'title': 'new'}))
@@ -173,6 +194,53 @@ class BeatJobsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(next(item.sha256 for item in before.artifacts if item.kind == 'mix'),
             next(item.sha256 for item in after.artifacts if item.kind == 'mix'))
         self.assertEqual(self.connection.execute('SELECT count(*) FROM tracks').fetchone()[0], 1)
+
+    async def _published(self):
+        request = self.request.model_copy(update={'mode': 'full', 'preview_pattern_id': None})
+        job = await beat_jobs.start(request)
+        complete = await self.finished(job.id)
+        self.assertEqual(complete.status, 'done', complete)
+        self.assertIsNotNone(complete.manifest)
+        track_id = complete.manifest.track_id if complete.manifest is not None else None
+        self.assertIsNotNone(track_id)
+        return job, int(track_id or 0)
+
+    def _played(self, track_id: int) -> Path:
+        row = db.get_track(track_id)
+        self.assertIsNotNone(row)
+        path = Path(str(row['audio_path'])).resolve()
+        self.assertTrue(path.is_file())
+        self.assertTrue(path.is_relative_to(db.FILES_DIR.resolve()))
+        return path
+
+    async def test_removing_a_published_render_keeps_library_playback(self) -> None:
+        job, track_id = await self._published()
+        original = self._played(track_id).read_bytes()
+        workspace = beat_render.workspace(job.id)
+        self.assertTrue(self._played(track_id).is_relative_to(workspace.resolve()))
+        await beat_jobs.remove(job.id)
+        self.assertFalse(workspace.exists())
+        played = self._played(track_id)
+        self.assertFalse(played.is_relative_to(workspace.resolve()))
+        self.assertEqual(played.read_bytes(), original)
+        captured = self.connection.execute('SELECT captured_source_path FROM audio_versions WHERE track_id=?', (track_id,)).fetchone()
+        self.assertIsNotNone(captured)
+        self.assertEqual(Path(str(captured[0])).resolve(), played)
+
+    async def test_removing_the_beat_keeps_library_playback(self) -> None:
+        job, track_id = await self._published()
+        original = self._played(track_id).read_bytes()
+        await beat_jobs.remove_document(self.document.id, 0)
+        self.assertFalse(beat_render.workspace(job.id).exists())
+        self.assertEqual(self._played(track_id).read_bytes(), original)
+
+    async def test_a_render_stays_when_library_playback_cannot_move(self) -> None:
+        job, track_id = await self._published()
+        with patch.object(db, 'update_track_audio', return_value=False), self.assertRaises(BeatError) as refused:
+            await beat_jobs.remove(job.id)
+        self.assertEqual(refused.exception.code, 'beat_render_in_use')
+        self.assertEqual(beat_jobs.get(job.id).id, job.id)
+        self.assertTrue(self._played(track_id).is_relative_to(beat_render.workspace(job.id).resolve()))
 
     async def test_recovery_retains_unverified_owner_and_never_kills_a_foreign_receipt(self) -> None:
         await beat_jobs._semaphore.acquire()

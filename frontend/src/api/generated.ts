@@ -752,6 +752,21 @@ export type BeatDocuments = {
   "documents": Array<BeatDocumentSummary>
 }
 
+export type BeatEasyRequest = {
+  "title"?: string
+  "bpm"?: number
+  "seed"?: number
+  "count"?: number
+  "bars"?: number
+  "swing"?: number
+  "style"?: "drums" | "hiphop" | "rnb" | "pop" | "rock" | "house" | "disco" | "techno" | "reggae" | "latin"
+  "region"?: ("china" | "japan" | "korea" | "indonesia" | "india" | "thailand" | null)
+}
+
+export type BeatEasyResponse = {
+  "documents": Array<BeatDocumentSummary>
+}
+
 export type BeatHumanizeRequest = {
   "expected_revision": number
   "pattern_id": "A" | "B" | "C" | "D"
@@ -790,7 +805,7 @@ export type BeatJob = {
   "finished_at"?: (string | null)
   "progress_frames"?: (number | null)
   "total_frames"?: (number | null)
-  "error_code"?: ("beat_pattern_invalid" | "beat_render_limit" | "beat_swing_grid_unsupported" | "beat_sample_changed" | "beat_instrument_missing" | "beat_midi_channels_exhausted" | "beat_midi_percussion_overlap" | "beat_not_found" | "beat_job_not_found" | "beat_revision_conflict" | "beat_submission_conflict" | "beat_queue_full" | "beat_disk_full" | "beat_worker_failed" | "beat_cleanup_failed" | "beat_save_failed" | "beat_storage_unavailable" | "beat_kit_invalid" | "beat_cancelled" | "beat_interrupted" | null)
+  "error_code"?: ("beat_pattern_invalid" | "beat_render_limit" | "beat_swing_grid_unsupported" | "beat_sample_changed" | "beat_instrument_missing" | "beat_midi_channels_exhausted" | "beat_midi_percussion_overlap" | "beat_not_found" | "beat_job_not_found" | "beat_revision_conflict" | "beat_submission_conflict" | "beat_queue_full" | "beat_disk_full" | "beat_worker_failed" | "beat_cleanup_failed" | "beat_save_failed" | "beat_storage_unavailable" | "beat_kit_invalid" | "beat_cancelled" | "beat_interrupted" | "beat_render_busy" | "beat_render_in_use" | null)
   "manifest"?: (BeatRenderManifest | null)
 }
 
@@ -986,6 +1001,11 @@ export type BeatPresetTuning = {
   "review_status"?: "unreviewed"
 }
 
+export type BeatRemoval = {
+  "beat_id": string
+  "removed"?: true
+}
+
 export type BeatRenderConditioningSource = {
   "kind": "beat_render"
   "beat_id": string
@@ -1013,8 +1033,13 @@ export type BeatRenderManifest = {
   "events_sha256": string
   "artifacts": Array<BeatArtifact>
   "warnings"?: Array<("beat_event_clamped" | "beat_midi_timing_quantized" | "beat_midi_approximation" | "beat_midi_generic_sounds" | "beat_midi_percussion_retrigger" | "beat_silent" | "beat_peak_over_one" | "beat_midi_unavailable")>
-  "midi_error_code"?: ("beat_pattern_invalid" | "beat_render_limit" | "beat_swing_grid_unsupported" | "beat_sample_changed" | "beat_instrument_missing" | "beat_midi_channels_exhausted" | "beat_midi_percussion_overlap" | "beat_not_found" | "beat_job_not_found" | "beat_revision_conflict" | "beat_submission_conflict" | "beat_queue_full" | "beat_disk_full" | "beat_worker_failed" | "beat_cleanup_failed" | "beat_save_failed" | "beat_storage_unavailable" | "beat_kit_invalid" | "beat_cancelled" | "beat_interrupted" | null)
+  "midi_error_code"?: ("beat_pattern_invalid" | "beat_render_limit" | "beat_swing_grid_unsupported" | "beat_sample_changed" | "beat_instrument_missing" | "beat_midi_channels_exhausted" | "beat_midi_percussion_overlap" | "beat_not_found" | "beat_job_not_found" | "beat_revision_conflict" | "beat_submission_conflict" | "beat_queue_full" | "beat_disk_full" | "beat_worker_failed" | "beat_cleanup_failed" | "beat_save_failed" | "beat_storage_unavailable" | "beat_kit_invalid" | "beat_cancelled" | "beat_interrupted" | "beat_render_busy" | "beat_render_in_use" | null)
   "track_id"?: (number | null)
+}
+
+export type BeatRenderRemoval = {
+  "render_id": string
+  "removed"?: true
 }
 
 export type BeatRenderRequest = {
@@ -27241,6 +27266,132 @@ const schemas = {
     },
     "type": "object"
   },
+  "BeatEasyRequest": {
+    "additionalProperties": false,
+    "properties": {
+      "title": {
+        "maxLength": 120,
+        "minLength": 1,
+        "pattern": "\\S",
+        "type": "string"
+      },
+      "bpm": {
+        "maximum": 300,
+        "minimum": 20,
+        "type": "number"
+      },
+      "seed": {
+        "maximum": 2147483647,
+        "minimum": 0,
+        "type": "integer"
+      },
+      "count": {
+        "maximum": 10,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "bars": {
+        "maximum": 64,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "swing": {
+        "maximum": 0.75,
+        "minimum": 0.5,
+        "type": "number"
+      },
+      "style": {
+        "enum": [
+          "drums",
+          "hiphop",
+          "rnb",
+          "pop",
+          "rock",
+          "house",
+          "disco",
+          "techno",
+          "reggae",
+          "latin"
+        ],
+        "type": "string"
+      },
+      "region": {
+        "anyOf": [
+          {
+            "enum": [
+              "china",
+              "japan",
+              "korea",
+              "indonesia",
+              "india",
+              "thailand"
+            ],
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      }
+    },
+    "type": "object"
+  },
+  "BeatDocumentSummary": {
+    "additionalProperties": false,
+    "properties": {
+      "id": {
+        "maxLength": 32,
+        "minLength": 32,
+        "pattern": "^[0-9a-f]{32}$",
+        "type": "string"
+      },
+      "revision": {
+        "maximum": 9007199254740991,
+        "minimum": 0,
+        "type": "integer"
+      },
+      "title": {
+        "maxLength": 120,
+        "minLength": 1,
+        "type": "string"
+      },
+      "bpm": {
+        "maximum": 300,
+        "minimum": 20,
+        "type": "number"
+      },
+      "updated_at": {
+        "maxLength": 40,
+        "minLength": 20,
+        "type": "string"
+      }
+    },
+    "required": [
+      "id",
+      "revision",
+      "title",
+      "bpm",
+      "updated_at"
+    ],
+    "type": "object"
+  },
+  "BeatEasyResponse": {
+    "additionalProperties": false,
+    "properties": {
+      "documents": {
+        "items": {
+          "$ref": "#/$defs/BeatDocumentSummary"
+        },
+        "maxItems": 10,
+        "minItems": 1,
+        "type": "array"
+      }
+    },
+    "required": [
+      "documents"
+    ],
+    "type": "object"
+  },
   "BeatUpdateRequest": {
     "additionalProperties": false,
     "properties": {
@@ -27355,45 +27506,6 @@ const schemas = {
     ],
     "type": "object"
   },
-  "BeatDocumentSummary": {
-    "additionalProperties": false,
-    "properties": {
-      "id": {
-        "maxLength": 32,
-        "minLength": 32,
-        "pattern": "^[0-9a-f]{32}$",
-        "type": "string"
-      },
-      "revision": {
-        "maximum": 9007199254740991,
-        "minimum": 0,
-        "type": "integer"
-      },
-      "title": {
-        "maxLength": 120,
-        "minLength": 1,
-        "type": "string"
-      },
-      "bpm": {
-        "maximum": 300,
-        "minimum": 20,
-        "type": "number"
-      },
-      "updated_at": {
-        "maxLength": 40,
-        "minLength": 20,
-        "type": "string"
-      }
-    },
-    "required": [
-      "id",
-      "revision",
-      "title",
-      "bpm",
-      "updated_at"
-    ],
-    "type": "object"
-  },
   "BeatDocuments": {
     "additionalProperties": false,
     "properties": {
@@ -27469,6 +27581,25 @@ const schemas = {
         "type": "string"
       },
       "archived": {
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "beat_id"
+    ],
+    "type": "object"
+  },
+  "BeatRemoval": {
+    "additionalProperties": false,
+    "properties": {
+      "beat_id": {
+        "maxLength": 32,
+        "minLength": 32,
+        "pattern": "^[0-9a-f]{32}$",
+        "type": "string"
+      },
+      "removed": {
+        "const": true,
         "type": "boolean"
       }
     },
@@ -27785,7 +27916,9 @@ const schemas = {
               "beat_storage_unavailable",
               "beat_kit_invalid",
               "beat_cancelled",
-              "beat_interrupted"
+              "beat_interrupted",
+              "beat_render_busy",
+              "beat_render_in_use"
             ],
             "type": "string"
           },
@@ -27951,7 +28084,9 @@ const schemas = {
               "beat_storage_unavailable",
               "beat_kit_invalid",
               "beat_cancelled",
-              "beat_interrupted"
+              "beat_interrupted",
+              "beat_render_busy",
+              "beat_render_in_use"
             ],
             "type": "string"
           },
@@ -27995,6 +28130,25 @@ const schemas = {
     },
     "required": [
       "jobs"
+    ],
+    "type": "object"
+  },
+  "BeatRenderRemoval": {
+    "additionalProperties": false,
+    "properties": {
+      "render_id": {
+        "maxLength": 32,
+        "minLength": 32,
+        "pattern": "^[0-9a-f]{32}$",
+        "type": "string"
+      },
+      "removed": {
+        "const": true,
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "render_id"
     ],
     "type": "object"
   },
@@ -49333,6 +49487,22 @@ export function parseBeatCreateRequest(value: unknown): BeatCreateRequest {
   return value
 }
 
+function isBeatEasyRequest(value: unknown): value is BeatEasyRequest {
+  return decodeSchema(schemas.BeatEasyRequest, value, schemas)
+}
+export function parseBeatEasyRequest(value: unknown): BeatEasyRequest {
+  if (!isBeatEasyRequest(value)) throw new TypeError("Invalid BeatEasyRequest response")
+  return value
+}
+
+function isBeatEasyResponse(value: unknown): value is BeatEasyResponse {
+  return decodeSchema(schemas.BeatEasyResponse, value, schemas)
+}
+export function parseBeatEasyResponse(value: unknown): BeatEasyResponse {
+  if (!isBeatEasyResponse(value)) throw new TypeError("Invalid BeatEasyResponse response")
+  return value
+}
+
 function isBeatUpdateRequest(value: unknown): value is BeatUpdateRequest {
   return decodeSchema(schemas.BeatUpdateRequest, value, schemas)
 }
@@ -49389,6 +49559,14 @@ export function parseBeatArchiveResponse(value: unknown): BeatArchiveResponse {
   return value
 }
 
+function isBeatRemoval(value: unknown): value is BeatRemoval {
+  return decodeSchema(schemas.BeatRemoval, value, schemas)
+}
+export function parseBeatRemoval(value: unknown): BeatRemoval {
+  if (!isBeatRemoval(value)) throw new TypeError("Invalid BeatRemoval response")
+  return value
+}
+
 function isBeatKits(value: unknown): value is BeatKits {
   return decodeSchema(schemas.BeatKits, value, schemas)
 }
@@ -49418,6 +49596,14 @@ function isBeatJobs(value: unknown): value is BeatJobs {
 }
 export function parseBeatJobs(value: unknown): BeatJobs {
   if (!isBeatJobs(value)) throw new TypeError("Invalid BeatJobs response")
+  return value
+}
+
+function isBeatRenderRemoval(value: unknown): value is BeatRenderRemoval {
+  return decodeSchema(schemas.BeatRenderRemoval, value, schemas)
+}
+export function parseBeatRenderRemoval(value: unknown): BeatRenderRemoval {
+  if (!isBeatRenderRemoval(value)) throw new TypeError("Invalid BeatRenderRemoval response")
   return value
 }
 
