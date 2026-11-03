@@ -10,6 +10,7 @@ import VideoPreviewPlayer from './VideoPreviewPlayer.vue'
 import VideoProjectLibrary from './VideoProjectLibrary.vue'
 import VideoCloudPanel from './VideoCloudPanel.vue'
 import VideoDirectionPanel from './VideoDirectionPanel.vue'
+import VideoMotionLayout from './VideoMotionLayout.vue'
 import VideoDialoguePanel from './VideoDialoguePanel.vue'
 import VideoSoundtrackPanel from './VideoSoundtrackPanel.vue'
 import VideoCharacterPanel from './VideoCharacterPanel.vue'
@@ -43,7 +44,7 @@ function sceneCutDeleted(cut: VideoSceneCut) {
 }
 const { tracks, projects, legacyVideos, project, draft, step, selectedShotId, selectedPreviewIds, variantsPerShot, trackId,
   selectedTrack, selectedShot, savedShot, loading, acting, saving, dirty, error, saveError, serverBusy, readiness, now, undoStack, active, readOnly, problem, coverageEnd, approvalCount,
-  cloudSubmit, cloudResume, detachAdapter, save, selectProject, removeProject, reloadProject, createProject, preview, render, analyze, approve, resume, cancel, duplicate, exportVideo, upload, uploadSpeech, clearSpeech, speakLine, applyCharacter, applyTrainedCharacter, editShots, undo, redo, refreshCue, addShot } = useVideoWorkspace()
+  cloudSubmit, cloudResume, detachAdapter, save, selectProject, removeProject, reloadProject, createProject, preview, motionPreview, motionApprove, render, analyze, approve, resume, cancel, duplicate, exportVideo, upload, uploadSpeech, clearSpeech, speakLine, applyCharacter, applyTrainedCharacter, editShots, undo, redo, refreshCue, addShot } = useVideoWorkspace()
 watch([() => route.query.project, loading], ([id, busy]) => {
   if (!busy && typeof id === 'string' && /^[0-9a-f]{32}$/.test(id)) void selectProject(id)
 }, { immediate: true })
@@ -82,6 +83,7 @@ const searchedTracks = computed(() => tracks.value.filter((track) => `${track.ti
 const engineOption = computed(() => readiness.value?.options.find((option) => option.id === (draft.value?.settings.engine_pack ?? 'ltx23')))
 const cloudMode = computed(() => draft.value?.provider_config?.provider === 'openrouter')
 const generatedMode = computed(() => draft.value?.mode === 'generated')
+const motionMode = computed(() => draft.value?.mode === 'motion')
 const repairDescriptionFor = ref('')
 watch([() => selectedShot.value?.id, generatedMode, () => selectedShot.value ? shotProblem(draft.value?.shots ?? [], selectedShot.value.id, timelineLimit.value, cloudMode.value) === 'bad_prompt' : false], ([id, generated, invalid]) => {
   if (generated || id !== repairDescriptionFor.value) repairDescriptionFor.value = ''
@@ -115,7 +117,27 @@ const canCompute = computed(() => !cloudMode.value && shotsReady.value && (!gene
 const textReady = computed(() => !draft.value?.export_settings.include_overlays || !draft.value.overlays.length || Boolean(readiness.value?.overlay_ready))
 const canAssemble = computed(() => canCompute.value && textReady.value)
 const canExport = computed(() => shotsReady.value && textReady.value)
-const canResume = computed(() => project.value?.job?.operation === 'export' ? canExport.value : project.value?.job?.operation === 'preview' ? canCompute.value : canAssemble.value)
+function sectionsHaveGap(shots: readonly { start_sec: number; seconds?: number }[]): boolean {
+  const ordered = [...shots].sort((a, b) => a.start_sec - b.start_sec)
+  if (!ordered.length || ordered[0].start_sec > 1e-4) return true
+  let end = ordered[0].start_sec + (ordered[0].seconds ?? 4)
+  for (const shot of ordered.slice(1)) {
+    if (Math.abs(shot.start_sec - end) > 1e-4) return true
+    end = shot.start_sec + (shot.seconds ?? 4)
+  }
+  return false
+}
+const motionGap = computed(() => motionMode.value && sectionsHaveGap(draft.value?.shots ?? []))
+const canMotionPreview = computed(() => shotsReady.value && !motionGap.value && textReady.value)
+const canMotionApprove = computed(() => !readOnly.value && !dirty.value && !active.value && Boolean(project.value?.motion_preview))
+const motionPreviewBlocker = computed(() => videoBlocker(false) || (motionGap.value ? t('video.err.motion_gap') : '') || (!textReady.value ? t('videoWorkspace.textDependencyHint') : ''))
+const canResume = computed(() => {
+  const operation = project.value?.job?.operation
+  if (operation === 'motion_preview') return canMotionPreview.value
+  if (operation === 'export') return canExport.value
+  if (operation === 'preview') return canCompute.value
+  return canAssemble.value
+})
 function videoBlocker(generation: boolean): string {
   if (readOnly.value) return t('videoExperience.busy')
   if (project.value?.source_changed) return t('videoWorkspace.sourceChanged')
@@ -130,7 +152,11 @@ function videoBlocker(generation: boolean): string {
 }
 const computeBlocker = computed(() => videoBlocker(true))
 const assemblyBlocker = computed(() => computeBlocker.value || (!textReady.value ? t('videoWorkspace.textDependencyHint') : ''))
-const exportBlocker = computed(() => videoBlocker(false) || (!textReady.value ? t('videoWorkspace.textDependencyHint') : '') || (approvalCount.value !== draft.value?.shots.length ? t('videoExperience.approvalRequired') : ''))
+const exportBlocker = computed(() => {
+  const shared = videoBlocker(false) || (!textReady.value ? t('videoWorkspace.textDependencyHint') : '')
+  if (motionMode.value) return shared || (project.value?.motion_approval ? '' : t('video.err.motion_approval_required'))
+  return shared || (approvalCount.value !== draft.value?.shots.length ? t('videoExperience.approvalRequired') : '')
+})
 const shotVariants = computed(() => savedShot.value?.variants ?? [])
 function shotStrip(id: string): string {
   const shot = project.value?.shots?.find(item => item.id === id)
@@ -208,7 +234,7 @@ function stepKey(event: KeyboardEvent, index: number) {
 function stepDone(value: VideoWorkspaceStep) {
   if (showNewProject.value || !project.value || !draft.value) return false
   return value === 'song' ? Boolean(project.value) : value === 'direction' ? Boolean(draft.value?.direction || pictureProject.value || draft.value?.mode !== 'generated')
-    : value === 'storyboard' ? validShots.value : value === 'preview' ? approvalCount.value > 0 && approvalCount.value === draft.value?.shots.length : Boolean(project.value?.file_url)
+    : value === 'storyboard' ? validShots.value : value === 'preview' ? (draft.value.mode === 'motion' ? Boolean(project.value.motion_approval) : approvalCount.value > 0 && approvalCount.value === draft.value?.shots.length) : Boolean(project.value?.file_url)
 }
 function length(value: VideoClipLength) {
   if (draft.value && selectedShot.value) editShots(changeShotLength(draft.value.shots, selectedShot.value.id, value, ripple.value))
@@ -240,6 +266,13 @@ function audioStopped() { if (audio.value) releasePlaybackIfCurrent(audio.value)
 function seek(seconds: number) { if (audio.value) { audio.value.currentTime = seconds; position.value = seconds; auditionEnd.value = null } }
 function addMarker() {
   if (draft.value) draft.value.markers.push({ id: newVideoId(), time_sec: frameTime(position.value), kind: 'manual', label: t('videoWorkspace.manualMarker'), confidence: 1 })
+}
+function placeMotionCue(slot: 'top' | 'center' | 'bottom') {
+  if (!draft.value || !project.value || readOnly.value || draft.value.overlays.length >= 100) return
+  const start = frameTime(position.value)
+  const end = Math.min(project.value.duration_sec, start + 4)
+  if (end <= start) return
+  draft.value.overlays.push({ id: newVideoId(), kind: slot === 'bottom' ? 'lyric' : 'title', text: project.value.track_title || project.value.name, start_sec: start, end_sec: end, position: slot, font_size: 36, color: '#ffffff' })
 }
 function addOverlay() {
   if (draft.value && project.value) draft.value.overlays.push({ id: newVideoId(), kind: 'title', text: project.value.track_title || project.value.name,
@@ -425,17 +458,24 @@ onBeforeUnmount(stopSource)
           <p v-if="shotProblem(draft.shots, selectedShot.id, timelineLimit, cloudMode)" role="alert" class="text-status-failed">{{ videoErrorText(shotProblem(draft.shots, selectedShot.id, timelineLimit, cloudMode)) }}</p>
         </fieldset>
         <details v-if="!pictureProject" class="video-card video-secondary"><summary>{{ t('videoExperience.markers') }}</summary><div class="mt-4 space-y-2"><div class="flex flex-wrap items-center justify-between gap-2"><h3>{{ t('videoWorkspace.markers') }} <span v-if="project.analysis?.tempo_bpm" class="text-text-dim">~{{ Math.round(project.analysis.tempo_bpm) }} BPM</span></h3><button :disabled="readOnly" @click="addMarker">{{ t('videoWorkspace.addMarker') }}</button></div><p class="text-xs text-text-dim">{{ t('videoWorkspace.markerHint') }}</p><div class="max-h-48 overflow-y-auto space-y-1"><div v-for="marker in importantMarkers" :key="marker.id" class="flex flex-wrap items-center gap-2 text-sm"><button @click="seek(marker.time_sec)">{{ clockText(marker.time_sec) }} · {{ marker.label || marker.kind }}</button><span>{{ Math.round((marker.confidence ?? 0) * 100) }}%</span><button :disabled="readOnly || !selectedShot" @click="snapShot(marker)">{{ t('videoWorkspace.snap') }}</button><button v-if="marker.kind === 'manual'" :disabled="readOnly" @click="draft.markers = draft.markers.filter((item) => item.id !== marker.id)">{{ t('video.removeShot') }}</button></div></div></div></details>
-        <div class="flex flex-wrap gap-2"><button v-if="!cloudMode" :disabled="!canCompute || !selectedShot" class="primary" @click="preview()">{{ t('videoWorkspace.previewShot') }}</button><button type="button" @click="changeStep('preview', true)">{{ t('videoWorkspace.reviewPreviews') }}</button></div>
+        <VideoMotionLayout v-if="motionMode" :aspect="draft.export_settings.aspect ?? 'landscape'" :overlays="draft.overlays" :markers="draft.markers" :playhead="position" :duration="project.duration_sec" :read-only="readOnly" @place="placeMotionCue" />
+        <div class="flex flex-wrap gap-2"><button v-if="!cloudMode && !motionMode" :disabled="!canCompute || !selectedShot" class="primary" @click="preview()">{{ t('videoWorkspace.previewShot') }}</button><button type="button" @click="changeStep('preview', true)">{{ t('videoWorkspace.reviewPreviews') }}</button></div>
         <p v-if="computeBlocker" role="status" class="text-sm text-status-failed">{{ computeBlocker }}</p><p class="text-sm text-text-dim">{{ t(cloudMode ? 'videoCloud.noLocal' : 'videoWorkspace.previewHint') }}</p>
       </template>
       <template v-else-if="draft && project && step === 'preview'">
         <p v-if="cloudMode && active" class="text-sm text-text-dim">{{t('videoCloud.stopHint')}}</p>
 
         <VideoCloudPanel v-if="cloudMode" :project="project" :shot-id="selectedShotId" :read-only="readOnly" :dirty="dirty" @submit="cloudSubmit" @save="save" />
+        <template v-else-if="motionMode">
+          <VideoMotionLayout :aspect="draft.export_settings.aspect ?? 'landscape'" :overlays="draft.overlays" :markers="draft.markers" :playhead="position" :duration="project.duration_sec" :read-only="readOnly" @place="placeMotionCue" />
+          <div class="video-actions"><button type="button" class="primary" :disabled="!canMotionPreview" @click="motionPreview(frameTime(position))">{{ t('videoWorkspace.motionPreview') }}</button><button type="button" :disabled="!canMotionApprove" @click="motionApprove()">{{ project.motion_approval ? t('videoWorkspace.motionApproved') : t('videoWorkspace.motionApprove') }}</button></div>
+          <p v-if="motionPreviewBlocker" role="status" class="text-sm text-status-failed">{{ motionPreviewBlocker }}</p>
+          <VideoPreviewPlayer v-if="project.motion_preview?.file_url" :src="videoMediaUrl(project.motion_preview.file_url, project.motion_preview.sha256)" :label="t('videoWorkspace.motionProof')" />
+        </template>
         <fieldset v-else :disabled="readOnly" class="video-card space-y-3"><h3 class="font-semibold">{{ t('videoExperience.previewSettings') }}</h3><label>{{ t('videoWorkspace.variantCount') }}<select v-model.number="variantsPerShot"><option :value="1">1</option><option :value="2">2</option><option :value="3" :disabled="!generatedMode">3</option></select></label><p v-if="!generatedMode" class="text-sm text-text-dim">{{ t('videoWorkspace.imageMotionHint') }}</p><div class="flex flex-wrap gap-3"><label v-for="(shot, index) in draft.shots" :key="shot.id" class="inline-check"><input v-model="selectedPreviewIds" type="checkbox" :value="shot.id">{{ index + 1 }} · {{ clockText(shot.start_sec) }}</label></div><button :disabled="!canCompute || !selectedPreviewIds.length" class="primary" @click="preview(selectedPreviewIds)">{{ t('videoWorkspace.previewSelected') }}</button></fieldset>
-        <div class="flex gap-2 overflow-x-auto"><button v-for="(shot, index) in draft.shots" :key="shot.id" :aria-pressed="selectedShotId === shot.id" @click="selectedShotId = shot.id">{{ t('video.shotLabel', { current: index + 1 }) }} <span v-if="project.shots?.find((item) => item.id === shot.id)?.approved_variant_id">✓</span></button></div>
-        <div v-if="!shotVariants.length" class="video-empty"><p class="font-semibold">{{ t('videoExperience.previewEmpty') }}</p><p class="mt-2 text-sm text-text-dim">{{ t('videoExperience.previewEmptyHint') }}</p></div>
-        <div class="grid gap-4 md:grid-cols-2"><article v-for="variant in shotVariants" :key="variant.id" class="rounded-xl border bg-panel p-4 space-y-3" :class="savedShot?.approved_variant_id === variant.id ? 'border-accent1' : 'border-border'">
+        <div v-if="!motionMode" class="flex gap-2 overflow-x-auto"><button v-for="(shot, index) in draft.shots" :key="shot.id" :aria-pressed="selectedShotId === shot.id" @click="selectedShotId = shot.id">{{ t('video.shotLabel', { current: index + 1 }) }} <span v-if="project.shots?.find((item) => item.id === shot.id)?.approved_variant_id">✓</span></button></div>
+        <div v-if="!motionMode && !shotVariants.length" class="video-empty"><p class="font-semibold">{{ t('videoExperience.previewEmpty') }}</p><p class="mt-2 text-sm text-text-dim">{{ t('videoExperience.previewEmptyHint') }}</p></div>
+        <div v-if="!motionMode" class="grid gap-4 md:grid-cols-2"><article v-for="variant in shotVariants" :key="variant.id" class="rounded-xl border bg-panel p-4 space-y-3" :class="savedShot?.approved_variant_id === variant.id ? 'border-accent1' : 'border-border'">
           <div class="flex items-center justify-between gap-2"><strong v-if="variant.cloud">{{ variant.cloud.receipt.model_id }}</strong><strong v-else>{{ t('videoWorkspace.seed') }} {{ variant.seed }}</strong><span>{{ t(`videoWorkspace.status.${variant.status ?? 'queued'}`) }}</span></div>
           <VideoPreviewPlayer v-if="variant.status === 'ready' && variant.file_url" :src="variant.file_url" :poster="variant.poster_url" :label="t('videoWorkspace.variantVideo', { seed: variant.seed })" />
           <img v-if="variant.filmstrip_url" :src="variant.filmstrip_url" :alt="t('videoDialogue.filmstrip', { number: draft.shots.findIndex(shot => shot.id === selectedShotId) + 1 })" loading="lazy" class="w-full rounded bg-black" />
@@ -443,10 +483,10 @@ onBeforeUnmount(stopSource)
           <div v-if="variant.cloud" class="space-y-2 text-xs text-text-dim"><p>{{ t('videoCloud.duration', { native: variant.cloud.source_duration_sec ?? variant.cloud.remote_duration_sec, slot: variant.cloud.slot_duration_sec }) }}</p><p>{{ t('videoCloud.estimate', { cost: variant.cloud.receipt.estimated_usd.toFixed(3) }) }}</p><p>{{ variant.cloud.receipt.actual_cost_usd != null ? t('videoCloud.actual', { cost: variant.cloud.receipt.actual_cost_usd.toFixed(3) }) : t('videoCloud.unreported') }}</p><p v-if="variant.cloud.receipt.remote_id">{{ t('videoCloud.remote', { id: variant.cloud.receipt.remote_id }) }}</p><p v-if="variant.cloud.receipt.state === 'submission_unknown' || !variant.cloud.receipt.remote_id && variant.cloud.receipt.state === 'canceled_tracking'" role="alert">{{ t('videoCloud.unknown') }}</p><button v-if="['submitted','canceled_tracking','completed'].includes(variant.cloud.receipt.state) && variant.cloud.receipt.remote_id && variant.status !== 'ready'" type="button" :disabled="readOnly || dirty" @click="cloudResume(variant.id)">{{ t('videoCloud.resume') }}</button></div><details><summary>{{ t('videoWorkspace.details') }}</summary><p class="mt-2 whitespace-pre-wrap text-sm">{{ variant.prompt || selectedShot?.prompt }}</p><p v-if="!variant.cloud" class="text-xs text-text-dim">{{ variant.settings?.engine_pack }} · {{ variant.settings?.width }}×{{ variant.settings?.height }} · {{ variant.settings?.stage1_steps }} + {{ variant.settings?.stage2_steps }} · CFG {{ variant.settings?.cfg_scale }}</p><p v-for="timing in variant.timings" :key="timing.started_at" class="text-xs">{{ timing.phase }} · {{ clockText(timing.duration_sec ?? 0) }}</p></details>
           <button v-if="variant.status === 'ready'" :disabled="readOnly || savedShot?.approved_variant_id === variant.id" @click="approve(selectedShotId, variant.id)">{{ savedShot?.approved_variant_id === variant.id ? t('videoWorkspace.approved') : t('videoWorkspace.approve') }}</button>
         </article></div>
-        <p v-if="computeBlocker" role="status" class="text-sm text-status-failed">{{ computeBlocker }}</p><div class="video-actions"><button v-if="!cloudMode" :disabled="!canCompute || !selectedShot" @click="preview()">{{ t('videoWorkspace.retryShot') }}</button><button type="button" @click="changeStep('storyboard', true)">{{ t('videoWorkspace.editStoryboard') }}</button><button type="button" class="primary" @click="changeStep('export', true)">{{ t('videoWorkspace.continueExport') }}</button></div>
+        <p v-if="!motionMode && computeBlocker" role="status" class="text-sm text-status-failed">{{ computeBlocker }}</p><div class="video-actions"><button v-if="!cloudMode && !motionMode" :disabled="!canCompute || !selectedShot" @click="preview()">{{ t('videoWorkspace.retryShot') }}</button><button type="button" @click="changeStep('storyboard', true)">{{ t('videoWorkspace.editStoryboard') }}</button><button type="button" class="primary" @click="changeStep('export', true)">{{ t('videoWorkspace.continueExport') }}</button></div>
       </template>
       <template v-else-if="draft && project && step === 'export'">
-<p class="text-sm font-medium text-text">{{ t('videoExperience.approvalProgress', { approved: approvalCount, total: draft.shots.length }) }}</p>
+<p v-if="!motionMode" class="text-sm font-medium text-text">{{ t('videoExperience.approvalProgress', { approved: approvalCount, total: draft.shots.length }) }}</p>
         <fieldset :disabled="readOnly" class="rounded-xl bg-panel p-4 space-y-4"><div class="grid gap-4 sm:grid-cols-2"><label>{{ t('videoWorkspace.aspect') }}<select v-model="draft.export_settings.aspect"><option value="landscape">16:9</option><option value="portrait">9:16</option><option value="square">1:1</option></select></label><label>{{ t('videoWorkspace.encodeQuality') }}<select v-model="draft.export_settings.quality"><option value="fast">{{ t('video.qualityFaster') }}</option><option value="standard">{{ t('video.qualityStandard') }}</option><option value="high">{{ t('videoWorkspace.high') }}</option></select></label></div><p class="text-xs text-text-dim">{{ reelProject && draft.export_settings.aspect === 'portrait' ? t('videoDirection.reelSizeHint') : pictureProject ? t('videoExperience.silentExport') : t('videoWorkspace.exportHint') }}</p>
           <LoudnessControls :model-value="draft.export_settings.loudness ?? { profile: 'off', integrated_lufs: -16, true_peak_dbtp: -2 }" @update:model-value="draft.export_settings.loudness = $event" />
           <label class="inline-check"><input v-model="draft.export_settings.visible_ai_label" type="checkbox">{{ t('exportQuality.visibleLabel') }}</label><p class="text-xs text-text-dim">{{ t('exportQuality.videoHint') }}</p>
@@ -456,8 +496,8 @@ onBeforeUnmount(stopSource)
           </div></details>
         </fieldset>
         <div class="grid gap-4 md:grid-cols-2">
-          <p v-if="cloudMode" class="text-sm text-text-dim">{{t('videoCloud.noLocal')}}</p><article v-else data-video-render-action class="video-card flex flex-col gap-3"><h3 class="font-semibold">{{ t('videoExperience.renderTitle') }}</h3><p class="text-sm leading-relaxed text-text-dim">{{ t('videoExperience.renderDescription') }}</p><p v-if="assemblyBlocker" class="text-sm text-status-failed">{{ assemblyBlocker }}</p><button type="button" class="primary mt-auto" :disabled="!canAssemble" @click="render">{{ t('videoWorkspace.render') }}</button></article>
-          <article data-video-export-action class="video-card flex flex-col gap-3"><h3 class="font-semibold">{{ t('videoExperience.exportTitle') }}</h3><p class="text-sm leading-relaxed text-text-dim">{{ t('videoExperience.exportDescription') }}</p><p v-if="exportBlocker" class="text-sm text-status-failed">{{ exportBlocker }}</p><button type="button" class="mt-auto" :disabled="!canExport || approvalCount !== draft.shots.length" @click="exportVideo">{{ t('videoWorkspace.exportApproved') }}</button></article>
+          <p v-if="cloudMode" class="text-sm text-text-dim">{{t('videoCloud.noLocal')}}</p><article v-else-if="!motionMode" data-video-render-action class="video-card flex flex-col gap-3"><h3 class="font-semibold">{{ t('videoExperience.renderTitle') }}</h3><p class="text-sm leading-relaxed text-text-dim">{{ t('videoExperience.renderDescription') }}</p><p v-if="assemblyBlocker" class="text-sm text-status-failed">{{ assemblyBlocker }}</p><button type="button" class="primary mt-auto" :disabled="!canAssemble" @click="render">{{ t('videoWorkspace.render') }}</button></article>
+          <article data-video-export-action class="video-card flex flex-col gap-3"><h3 class="font-semibold">{{ motionMode ? t('videoWorkspace.motionExportTitle') : t('videoExperience.exportTitle') }}</h3><p class="text-sm leading-relaxed text-text-dim">{{ motionMode ? t('videoWorkspace.motionExportDescription') : t('videoExperience.exportDescription') }}</p><p v-if="exportBlocker" class="text-sm text-status-failed">{{ exportBlocker }}</p><button type="button" class="mt-auto" :disabled="!canExport || (motionMode ? !project.motion_approval : approvalCount !== draft.shots.length)" @click="exportVideo">{{ motionMode ? t('videoWorkspace.motionExport') : t('videoWorkspace.exportApproved') }}</button></article>
         </div>
         <button v-if="!cloudMode && (project.job?.status === 'failed' || project.job?.status === 'cancelled')" :disabled="!canResume" @click="resume">{{ t('videoWorkspace.resume') }}</button>
         <div class="video-card space-y-4"><h3 class="font-semibold">{{ t('videoExperience.finished') }}</h3>

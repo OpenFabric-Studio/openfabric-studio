@@ -17,6 +17,7 @@ from .video_contracts import (
     VideoPhaseTiming,
     VideoProjectJob,
     VideoRenderRequest,
+    MotionPreviewRequest,
     VideoRevisionRequest,
     ApproveVideoVariantRequest,
     VideoExportRequest,
@@ -300,7 +301,7 @@ def readiness() -> VideoReadinessResponse:
         analysis_ready=analysis,
         overlay_ready=overlay,
         options=options,
-        modes=["generated", "cover", "visualizer"],
+        modes=["generated", "cover", "visualizer", "motion"],
         warnings=warnings,
     )
 
@@ -1343,6 +1344,8 @@ async def start(
             raise store.VideoProjectError("source_changed")
         if not project.shots:
             raise store.VideoProjectError("no_shots")
+        if project.mode == "motion":
+            raise store.VideoProjectError("motion_mode_required")
         if operation != "export":
             store.ensure_character_lock(project)
         if any(
@@ -1419,7 +1422,344 @@ async def start(
         return result
 
 
+def _motion_inputs(document: store.StoredVideoProject) -> None:
+    from .video_motion import ordered_sections
+    from .video_text import validate_text
+
+    project = document.project
+    if project.mode != "motion":
+        raise store.VideoProjectError("motion_mode_required")
+    if project.track_id is None or document.source is None:
+        raise store.VideoProjectError("song_required")
+    if not project.references:
+        raise store.VideoProjectError("reference_required")
+    ordered_sections(project)
+    if project.export_settings.include_overlays and project.overlays:
+        try:
+            import PIL  # noqa: F401
+        except ImportError as exc:
+            raise store.VideoProjectError("image_tools_unavailable") from exc
+        width, height = aspect_size(project.export_settings, project.settings.width, project.settings.height)
+        for overlay in project.overlays:
+            validate_text(overlay, width, height)
+
+
+async def _admit_motion(project_id: str, revision: int) -> store.StoredVideoProject:
+    from .video_jobs import workers_unverified
+
+    async with admission_lock:
+        from .resource_admission import require_setup_idle
+
+        require_setup_idle()
+        store.ensure_open(project_id)
+        document = store.load(project_id)
+        from .video_dialogue import require_consent
+
+        require_consent(document.project)
+        store.require_retained_consent(document)
+        if document.worker is not None or project_id in _unverified:
+            raise store.VideoProjectError("worker_identity_unverified")
+        if document.project.revision != revision:
+            raise store.VideoProjectError("revision_conflict")
+        # Motion stays on the CPU slot. A generated-scene job owns the accelerator and does not block this slot.
+        if (
+            project_id in _tasks
+            or _cancelling
+            or project_id in _analysis_tasks
+            or workers_unverified()
+            or any(active_id not in _gpu_projects for active_id in _tasks)
+        ):
+            raise store.VideoProjectError("busy")
+        if store.source_changed(document):
+            raise store.VideoProjectError("source_changed")
+        try:
+            tool("ffmpeg")
+            tool("ffprobe")
+        except VideoMediaError as exc:
+            raise store.VideoProjectError("ffmpeg_missing") from exc
+        _motion_inputs(document)
+        return document
+
+
+async def motion_preview(project_id: str, body: MotionPreviewRequest) -> VideoProject:
+    from .video_motion import proof_span, template_fingerprint
+
+    document = await _admit_motion(project_id, body.revision)
+    start_sec, frame_count = proof_span(body.start_sec, document.project.duration_sec)
+    fingerprint = template_fingerprint(document)
+
+    def reserve(saved: store.StoredVideoProject) -> None:
+        saved.project.job = VideoProjectJob(
+            id=uuid.uuid4().hex,
+            operation="motion_preview",
+            status="queued",
+            window_start_sec=start_sec,
+            motion_fingerprint=fingerprint,
+        )
+
+    result = store.mutate(project_id, reserve, revision=body.revision)
+    _tasks[project_id] = asyncio.create_task(
+        _run_motion(project_id, fingerprint, start_sec, frame_count, export=False)
+    )
+    return result
+
+
+async def motion_export(project_id: str, body: VideoExportRequest) -> VideoProject:
+    from .video_motion import template_fingerprint
+
+    document = await _admit_motion(project_id, body.revision)
+    fingerprint = template_fingerprint(document)
+    approval = document.project.motion_approval
+    candidate = document.model_copy(deep=True)
+    candidate.project.export_settings = body.settings
+    if approval is None or approval.fingerprint != fingerprint or template_fingerprint(candidate) != fingerprint:
+        raise store.VideoProjectError("motion_approval_required")
+    if body.settings.attach_speech:
+        raise store.VideoProjectError("speech_picture_only")
+    _motion_inputs(candidate)
+
+    def reserve(saved: store.StoredVideoProject) -> None:
+        saved.project.export_settings = body.settings
+        saved.project.job = VideoProjectJob(
+            id=uuid.uuid4().hex,
+            operation="export",
+            status="queued",
+            motion_fingerprint=fingerprint,
+        )
+        saved.requested_export_settings = body.settings
+
+    result = store.mutate(project_id, reserve, revision=body.revision)
+    frame_count = max(1, int(math.floor(document.project.duration_sec * 24 + 1e-6)))
+    _tasks[project_id] = asyncio.create_task(
+        _run_motion(project_id, fingerprint, 0, frame_count, export=True)
+    )
+    return result
+
+
+async def _run_motion(
+    project_id: str,
+    fingerprint: str,
+    start_sec: float,
+    frame_count: int,
+    *,
+    export: bool,
+) -> None:
+    from .video_contracts import MotionPreviewRecord
+    from .video_motion import (
+        MotionRenderInput,
+        motion_components,
+        output_size,
+        proof_path,
+        template_fingerprint,
+        visible_label_text,
+    )
+
+    from . import audio_quality, export_provenance
+
+    partial: Path | None = None
+    scratch: Path | None = None
+    try:
+        def running(saved: store.StoredVideoProject) -> None:
+            if saved.project.job is not None:
+                saved.project.job.status = "running"
+                saved.project.job.started_at = store.now()
+
+        store.mutate(project_id, running, busy_ok=True, bump=False)
+        document = store.load(project_id)
+        project = document.project
+        if document.source is None or project.track_id is None:
+            raise store.VideoProjectError("source_missing")
+        width, height = output_size(project)
+        if project.job is None:
+            raise store.VideoProjectError("job_not_found")
+        scratch = store.artifact(project.id, f"runs/{project.job.id}/motion")
+        scratch.mkdir(parents=True, exist_ok=True)
+        picture = scratch / "picture.mp4"
+        song = scratch / ("source" + Path(document.source.path).suffix)
+        await copy_verified(store.source_path(project.track_id), song, document.source.sha256)
+        original_cover = store.reference_file(project.id, project.references[0].id)
+        cover = scratch / "cover.png"
+        await copy_verified(original_cover, cover, await hash_file(original_cover))
+        label = visible_label_text(document)
+        request = MotionRenderInput(
+            project=project, cover=cover,
+            dest=picture, width=width, height=height, start_sec=start_sec,
+            frame_count=frame_count, label=label,
+        )
+        request_file = scratch / "request.json"
+        store.atomic_text(request_file, request.model_dump_json())
+        await _command(project_id, [sys.executable, "-m", "app.video_motion", str(request_file)],
+                       "motion_render", timeout=21600)
+        duration = frame_count / 24
+        soundtrack = scratch / "programme.wav"
+        await _command(project_id, [tool("ffmpeg"), "-v", "error", "-nostdin", "-y",
+            "-ss", str(start_sec), "-i", str(song), "-vn", "-t", str(duration),
+            "-c:a", "pcm_f32le", str(soundtrack)], "preparing_soundtrack")
+
+        async def quality_command(argv: list[str], timeout: float) -> bytes:
+            return await _command(project_id, argv, "audio_quality", timeout=timeout)
+
+        if export and project.export_settings.loudness.target is not None:
+            measured = await audio_quality.measure(soundtrack, scratch, quality_command)
+            processing = audio_quality.normalization_filter(project.export_settings.loudness, measured)
+            if processing is not None:
+                normalized = scratch / "programme.normalized.wav"
+                await _command(project_id, [tool("ffmpeg"), "-v", "info", "-nostdin", "-y",
+                    "-i", str(soundtrack), "-af", processing, "-ar", "48000",
+                    "-c:a", "pcm_f32le", str(normalized)], "normalizing_soundtrack")
+                soundtrack = normalized
+        dest = store.artifact(project.id, f"exports/{project.job.id}.mp4") if export else proof_path(project.id)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        partial = dest.with_name(dest.stem + ".partial.mp4")
+        components = motion_components(document)
+        retained_tags = await _retained_metadata(project_id, [song]) if export else {}
+        previous_comment = next((value for key, value in retained_tags.items() if key.casefold() == "comment"), "")
+        argv = [tool("ffmpeg"), "-v", "error", "-nostdin", "-y", "-i", str(picture),
+            "-i", str(soundtrack), "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "aac",
+            *(part for key, value in retained_tags.items()
+              if key.casefold() not in {"comment", "openfabric_content_origin", "openfabric_export_id"}
+              for part in ("-metadata", f"{key}={value}")),
+            *export_provenance.metadata_args(project.job.id, export_provenance.origin(components), previous_comment),
+            "-movflags", "+use_metadata_tags", "-t", str(duration), str(partial)]
+        await _command(project_id, argv, "export" if export else "motion_preview", timeout=21600)
+        await validate_media(partial, frame_count / 24, (width, height), require_audio=True)
+        digest = store.file_hash(partial)
+        provenance = None
+        if export:
+            metrics = None
+            try:
+                metrics = (await audio_quality.measure(partial, scratch, quality_command, name="export")).metrics
+            except audio_quality.AudioQualityError:
+                logger.warning("Motion export audio measurement unavailable", exc_info=True)
+            except store.VideoProjectError as exc:
+                if exc.code != "processing_failed":
+                    raise
+                logger.warning("Motion export audio measurement failed", exc_info=True)
+            target = audio_quality.target_result(project.export_settings.loudness, metrics)
+            provenance = export_provenance.manifest(
+                project.job.id, "video", partial, components,
+                transformations=[f"motion:{width}x{height}:24fps", f"loudness:{project.export_settings.loudness.profile}:result={target}"],
+                measured_audio=metrics, visible_ai_label=bool(label),
+                audio_target=project.export_settings.loudness, audio_target_result=target,
+            )
+
+            def pending(saved: store.StoredVideoProject) -> None:
+                saved.pending_export = store.PendingExport(
+                    path=str(dest.relative_to(store.project_dir(project_id))), duration_sec=duration,
+                    width=width, height=height, fingerprint=fingerprint, project_revision=project.revision,
+                    output_sha256=digest, provenance=provenance,
+                )
+
+            store.mutate(project_id, pending, busy_ok=True, bump=False)
+        fresh = store.load(project_id)
+        if store.source_changed(fresh) or template_fingerprint(fresh) != fingerprint:
+            partial.unlink(missing_ok=True)
+            code = "source_changed" if store.source_changed(fresh) else "stale_preview"
+            _finish(project_id, "failed", code)
+            return
+        partial.replace(dest)
+        partial = None
+        if provenance is not None:
+            export_provenance.write(dest, provenance)
+
+        def publish(saved: store.StoredVideoProject) -> None:
+            if export:
+                saved.published_file = str(dest.relative_to(store.project_dir(project_id)))
+                saved.pending_export = None
+                saved.project.file_url = f"/api/videos/projects/{project_id}/file"
+                saved.project.export_provenance = provenance
+                saved.project.provenance_url = f"/api/videos/projects/{project_id}/provenance"
+                saved.project.manifest_url = f"/api/videos/projects/{project_id}/manifest"
+                saved.project.warnings = [code for code in saved.project.warnings if code not in {"loudness_target_warning", "loudness_target_inconclusive"}]
+                if provenance is not None and provenance.audio_target_result in {"warning", "inconclusive"}:
+                    saved.project.warnings.append("loudness_target_" + provenance.audio_target_result)
+            else:
+                saved.project.motion_preview = MotionPreviewRecord(
+                    fingerprint=fingerprint,
+                    start_sec=start_sec,
+                    duration_sec=frame_count / 24,
+                    sha256=digest,
+                    file_url=f"/api/videos/projects/{project_id}/motion-preview",
+                )
+
+        _publish_checked(project_id, publish)
+        if export:
+            poster = dest.with_suffix(".png")
+            await _poster(project_id, dest, poster)
+
+            def poster_url(saved: store.StoredVideoProject) -> None:
+                saved.project.poster_url = f"/api/videos/projects/{project_id}/poster"
+
+            store.mutate(project_id, poster_url, busy_ok=True, bump=False)
+        _finish(project_id, "ready", "")
+    except asyncio.CancelledError:
+        if partial is not None:
+            partial.unlink(missing_ok=True)
+        _finish(project_id, "cancelled", "cancelled")
+        raise
+    except (store.VideoProjectError, VideoMediaError) as exc:
+        if partial is not None:
+            partial.unlink(missing_ok=True)
+        _finish(project_id, "failed", exc.code)
+    except Exception:
+        logger.exception("Motion project %s failed", project_id)
+        if partial is not None:
+            partial.unlink(missing_ok=True)
+        _finish(project_id, "failed", "processing_failed")
+    finally:
+        if scratch is not None:
+            shutil.rmtree(scratch, ignore_errors=True)
+        if _tasks.get(project_id) is asyncio.current_task():
+            _tasks.pop(project_id, None)
+
+
+async def motion_approve(project_id: str, body: VideoRevisionRequest) -> VideoProject:
+    from .video_contracts import MotionApproval
+    from .video_motion import proof_path, template_fingerprint
+
+    document = store.load(project_id)
+    if project_id in _tasks or project_id in _unverified or document.worker is not None:
+        raise store.VideoProjectError("busy" if project_id in _tasks else "worker_identity_unverified")
+    if document.project.mode != "motion":
+        raise store.VideoProjectError("motion_mode_required")
+    if document.project.revision != body.revision:
+        raise store.VideoProjectError("revision_conflict")
+    if store.source_changed(document):
+        raise store.VideoProjectError("source_changed")
+    preview = document.project.motion_preview
+    if preview is None:
+        raise store.VideoProjectError("preview_required")
+    current = template_fingerprint(document)
+    proof = proof_path(project_id)
+    if preview.fingerprint != current or not proof.is_file() or store.file_hash(proof) != preview.sha256:
+        raise store.VideoProjectError("stale_preview")
+
+    def change(saved: store.StoredVideoProject) -> None:
+        saved.project.motion_approval = MotionApproval(
+            fingerprint=current,
+            preview_start_sec=preview.start_sec,
+            preview_duration_sec=preview.duration_sec,
+            approved_at=store.now(),
+        )
+
+    return store.mutate(project_id, change, revision=body.revision)
+
+
+def motion_preview_file(project_id: str) -> Path:
+    from .video_motion import proof_path
+
+    document = store.load(project_id)
+    preview = document.project.motion_preview
+    path = proof_path(project_id)
+    if preview is None or not path.is_file() or path.is_symlink() or store.file_hash(path) != preview.sha256:
+        raise store.VideoProjectError("not_found")
+    return path
+
+
 async def export(project_id: str, body: VideoExportRequest) -> VideoProject:
+    document = store.load(project_id)
+    if document.project.mode == "motion":
+        return await motion_export(project_id, body)
     return await start(
         project_id,
         VideoRenderRequest(revision=body.revision),
@@ -1429,9 +1769,33 @@ async def export(project_id: str, body: VideoExportRequest) -> VideoProject:
 
 
 async def resume(project_id: str, body: VideoRevisionRequest) -> VideoProject:
+    from .video_contracts import MotionPreviewRequest
+    from .video_motion import template_fingerprint
+
     document = store.load(project_id)
     job = document.project.job
     if job is None or job.status not in {"failed", "cancelled"}:
+        raise store.VideoProjectError("nothing_to_resume")
+    if document.project.mode == "motion" and job.operation == "motion_preview":
+        if job.motion_fingerprint != template_fingerprint(document):
+            raise store.VideoProjectError("stale_preview")
+        return await motion_preview(
+            project_id, MotionPreviewRequest(revision=body.revision, start_sec=job.window_start_sec)
+        )
+    if document.project.mode == "motion" and job.operation == "export":
+        if (
+            document.project.motion_approval is None
+            or document.project.motion_approval.fingerprint != template_fingerprint(document)
+        ):
+            raise store.VideoProjectError("stale_preview")
+        return await motion_export(
+            project_id,
+            VideoExportRequest(
+                revision=body.revision,
+                settings=document.requested_export_settings or document.project.export_settings,
+            ),
+        )
+    if job.operation == "motion_preview":
         raise store.VideoProjectError("nothing_to_resume")
     request = (
         document.render_request or VideoRenderRequest(revision=body.revision)
@@ -1846,8 +2210,10 @@ async def analyze(project_id: str, body: VideoRevisionRequest) -> VideoProject:
 
         def change(saved: store.StoredVideoProject) -> None:
             from .video_jobs import propose_plan
+            from .video_motion import sync_motion_approval
 
             project = saved.project
+            before = project.model_copy(deep=True)
             project.analysis = result
             manual = [marker for marker in project.markers if marker.kind == "manual"]
             remaining = 4000 - len(manual)
@@ -1915,6 +2281,7 @@ async def analyze(project_id: str, body: VideoRevisionRequest) -> VideoProject:
             project.warnings = list(
                 dict.fromkeys([*project.warnings, *result.warnings])
             )
+            sync_motion_approval(saved, before)
 
         return store.mutate(project_id, change, revision=body.revision)
     finally:

@@ -295,6 +295,12 @@ export function useVideoWorkspace() {
   function preview(ids = [selectedShotId.value]) {
     return action((row, signal) => api.previewVideoProject(row.id, { revision: row.revision, shot_ids: ids.filter(Boolean), variants_per_shot: variantsPerShot.value, reuse_completed: false }, signal), 'preview')
   }
+  function motionPreview(startSec: number) {
+    return action((row, signal) => api.previewMotionTemplate(row.id, { revision: row.revision, start_sec: startSec }, signal), 'preview')
+  }
+  function motionApprove() {
+    return action((row, signal) => api.approveMotionTemplate(row.id, { revision: row.revision }, signal))
+  }
   function cloudSubmit(projectId: string, body: api.VideoCloudSubmitRequest) {
     if (dirty.value || project.value?.id !== projectId || project.value.revision !== body.revision || selectedShotId.value !== body.shot_id) { error.value = 'quote_mismatch'; return }
     return action((row, signal) => api.submitCloudVideo(row.id, body, signal), 'preview', false)
@@ -396,5 +402,5 @@ export function useVideoWorkspace() {
   onUnmounted(() => { alive = false; generation++; lifetime.abort(); actionController?.abort(); loop.stop(); if (clock !== undefined) clearInterval(clock); if (saveTimer !== undefined) clearTimeout(saveTimer) })
   return { tracks, projects, legacyVideos, project, draft, step, selectedShotId, selectedPreviewIds, variantsPerShot, trackId,
     selectedTrack, selectedShot, savedShot, loading, acting, saving, dirty, error, saveError, serverBusy, readiness, now, undoStack, active, readOnly, problem, coverageEnd, approvalCount,
-    save, selectProject, reloadProject, removeProject, createProject, action, cloudSubmit, cloudResume, detachAdapter, preview, render, analyze, approve, resume, cancel, duplicate, exportVideo, upload, uploadSpeech, clearSpeech, speakLine, applyCharacter, applyTrainedCharacter, editShots, undo, redo, refreshCue, addShot }
+    save, selectProject, reloadProject, removeProject, createProject, action, cloudSubmit, cloudResume, detachAdapter, preview, motionPreview, motionApprove, render, analyze, approve, resume, cancel, duplicate, exportVideo, upload, uploadSpeech, clearSpeech, speakLine, applyCharacter, applyTrainedCharacter, editShots, undo, redo, refreshCue, addShot }
 }

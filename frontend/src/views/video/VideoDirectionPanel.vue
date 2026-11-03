@@ -19,10 +19,11 @@ const approachChoices: { mode: VideoDraft['mode']; title: string; hint: string; 
   { mode: 'generated', title: 'videoWorkspace.generated', hint: 'videoDirection.generatedHint', icon: 'video' },
   { mode: 'cover', title: 'videoWorkspace.cover', hint: 'videoDirection.coverHint', icon: 'editor' },
   { mode: 'visualizer', title: 'videoWorkspace.visualizer', hint: 'videoDirection.visualizerHint', icon: 'yue2' },
+  { mode: 'motion', title: 'videoWorkspace.motion', hint: 'videoDirection.motionHint', icon: 'singing' },
 ]
 const picture = computed(() => props.project.track_id == null)
 const reel = computed(() => props.project.preset === 'reel')
-const approaches = computed(() => picture.value || cloud.value ? approachChoices.filter((item) => item.mode === 'generated') : approachChoices)
+const approaches = computed(() => picture.value || reel.value || cloud.value ? approachChoices.filter((item) => item.mode === 'generated') : approachChoices)
 const generated = computed(() => draft.value.mode === 'generated')
 const cloud = computed(() => draft.value.provider_config?.provider === 'openrouter')
 const references = computed(() => props.project.references ?? [])
