@@ -207,6 +207,34 @@ it('shows distinct render and approved-export explanations with an approval bloc
   expect(button('Export approved clips').disabled).toBe(true)
 })
 
+it('previews one motion template from the playhead and exports only after approval', async () => {
+  project = { ...project, mode: 'motion', references: [{ id: 'f'.repeat(32), name: 'Cover', bytes: 4, width: 64, height: 64, url: '/cover.png' }] }
+  await mount()
+  button('3 Storyboard').click(); await flush()
+  expect(document.querySelector('[data-motion-layout-note]')?.textContent).toContain('not the rendered frame')
+  expect(document.body.textContent).not.toContain('Preview this shot')
+  button('4 Preview').click(); await flush()
+  expect(document.querySelector('[data-motion-layout]')).not.toBeNull()
+  expect(document.body.textContent).not.toContain('No previews for this shot yet')
+  expect(document.body.textContent).not.toContain('Generate selected previews')
+  expect(button('Preview from playhead').disabled).toBe(false)
+  expect(button('Approve template').disabled).toBe(true)
+  button('5 Export').click(); await flush()
+  expect(document.querySelector('[data-video-render-action]')).toBeNull()
+  expect(document.querySelector('[data-video-export-action]')?.textContent).toContain('Renders the whole song with this template')
+  expect(document.querySelector('[data-video-export-action]')?.textContent).toContain('Approve the current motion template before exporting.')
+  expect(document.body.textContent).not.toContain('Approve every shot')
+  expect(button('Export template').disabled).toBe(true)
+})
+
+it('keeps selected-shot preview for an animated cover', async () => {
+  project = { ...project, mode: 'cover', references: [{ id: 'f'.repeat(32), name: 'Cover', bytes: 4, width: 64, height: 64, url: '/cover.png' }] }
+  await mount()
+  button('4 Preview').click(); await flush()
+  expect(button('Generate selected previews').disabled).toBe(false)
+  expect(document.querySelector('[data-motion-layout]')).toBeNull()
+})
+
 it('deletes only the named confirmed project and keeps cancellation silent', async () => {
   const other = { ...videoProjectFixture('e'.repeat(32)), name: 'Other video' }
   vi.mocked(api.listVideoProjects).mockResolvedValue({ projects: [project, other] })

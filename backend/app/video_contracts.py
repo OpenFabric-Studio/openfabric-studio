@@ -12,7 +12,7 @@ from .voice_profile_contracts import CloudSpeechProvenance
 
 VideoId = Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
 VideoSeconds = Literal[2, 4, 6, 8, 10, 12]
-VideoMode = Literal["generated", "cover", "visualizer"]
+VideoMode = Literal["generated", "cover", "visualizer", "motion"]
 VideoProjectStatus = Literal[
     "idle", "queued", "running", "ready", "failed", "cancelled"
 ]
@@ -256,9 +256,26 @@ class CreateDialogueReelRequest(VideoContract):
         return self
 
 
+class MotionPreviewRecord(VideoContract):
+    fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
+    start_sec: float = Field(ge=0, le=21600)
+    duration_sec: float = Field(gt=0, le=4)
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    file_url: str = Field(min_length=1, max_length=200)
+
+
+class MotionApproval(VideoContract):
+    fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
+    preview_start_sec: float = Field(ge=0, le=21600)
+    preview_duration_sec: float = Field(gt=0, le=4)
+    approved_at: str = Field(min_length=1, max_length=40)
+
+
 class VideoProjectJob(VideoContract):
     id: VideoId
-    operation: Literal["preview", "render", "export"]
+    operation: Literal["preview", "render", "export", "motion_preview"]
+    window_start_sec: float = Field(default=0, ge=0, le=21600)
+    motion_fingerprint: str = ""
     status: Literal["queued", "running", "ready", "failed", "cancelled"]
     shot_ids: list[VideoId] = Field(default_factory=list, max_length=40)
     phase: str = ""
@@ -324,6 +341,8 @@ class VideoProject(VideoContract):
     markers: list[VideoMarker] = Field(default_factory=list, max_length=4000)
     analysis: VideoSongAnalysis | None = None
     lyric_timing: LyricTimingReport | None = None
+    motion_preview: MotionPreviewRecord | None = None
+    motion_approval: MotionApproval | None = None
     job: VideoProjectJob | None = None
     file_url: str = ""
     poster_url: str = ""
@@ -358,6 +377,10 @@ class CreateVideoProjectRequest(VideoContract):
 
 class VideoRevisionRequest(VideoContract):
     revision: int = Field(ge=1)
+
+
+class MotionPreviewRequest(VideoRevisionRequest):
+    start_sec: float = Field(ge=0, le=21600)
 
 
 class UpdateVideoProjectRequest(VideoRevisionRequest):
@@ -635,6 +658,7 @@ VIDEO_CLIENT_MODELS: list[type[BaseModel]] = [
     CreateVideoProjectRequest,
     UpdateVideoProjectRequest,
     VideoRevisionRequest,
+    MotionPreviewRequest,
     VideoRenderRequest,
     VideoCloudQuoteRequest,
     VideoCloudQuoteResponse,

@@ -145,7 +145,13 @@ async def time_lyrics(project_id: str, body: VideoRevisionRequest) -> VideoProje
         raise VideoProjectError(exc.code) from exc
 
     def change(stored: store.StoredVideoProject) -> None:
+        from .video_motion import sync_motion_approval
+        before = stored.project.model_copy(deep=True)
         stored.project.overlays = overlays
         stored.project.lyric_timing = report
+        if stored.project.overlays != before.overlays:
+            stored.project.file_url = ''
+            stored.project.poster_url = ''
+        sync_motion_approval(stored, before)
 
     return store.mutate(project_id, change, revision=body.revision)

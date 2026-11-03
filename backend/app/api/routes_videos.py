@@ -102,6 +102,7 @@ from ..video_contracts import (
     UpdateVideoProjectRequest,
     VideoRevisionRequest,
     VideoRenderRequest,
+    MotionPreviewRequest,
     ApproveVideoVariantRequest,
     VideoExportRequest,
     VideoSpeechLineRequest,
@@ -131,6 +132,7 @@ def _project_error(exc: projects.VideoProjectError) -> NoReturn:
             "revision_conflict",
             "source_changed",
             "stale_variant",
+            "stale_preview",
             "worker_identity_unverified",
         }
         else 404
@@ -432,6 +434,34 @@ async def align_project_lyrics(project_id: str, body: VideoRevisionRequest) -> V
 async def analyze_project(project_id: str, body: VideoRevisionRequest) -> VideoProject:
     try:
         return await renders.analyze(project_id, body)
+    except projects.VideoProjectError as exc:
+        _project_error(exc)
+
+
+@router.post("/projects/{project_id}/motion-preview", response_model=VideoProject)
+async def preview_motion(project_id: str, body: MotionPreviewRequest) -> VideoProject:
+    try:
+        return await renders.motion_preview(project_id, body)
+    except projects.VideoProjectError as exc:
+        _project_error(exc)
+
+
+@router.post("/projects/{project_id}/motion-approve", response_model=VideoProject)
+async def approve_motion(project_id: str, body: VideoRevisionRequest) -> VideoProject:
+    try:
+        return await renders.motion_approve(project_id, body)
+    except projects.VideoProjectError as exc:
+        _project_error(exc)
+
+
+@router.get("/projects/{project_id}/motion-preview")
+def download_motion_preview(project_id: str) -> FileResponse:
+    try:
+        return FileResponse(
+            renders.motion_preview_file(project_id),
+            media_type="video/mp4",
+            filename="motion-preview.mp4",
+        )
     except projects.VideoProjectError as exc:
         _project_error(exc)
 

@@ -1780,7 +1780,7 @@ export type CreateVideoProjectRequest = {
   "track_id"?: (number | null)
   "name"?: string
   "preset"?: "none" | "reel"
-  "mode"?: "generated" | "cover" | "visualizer"
+  "mode"?: "generated" | "cover" | "visualizer" | "motion"
   "direction"?: string
   "seed"?: number
   "duration_sec"?: (number | null)
@@ -3198,6 +3198,26 @@ export type ModuleSetupFailure = {
   "recovery": string
   "phase"?: (string | null)
   "retryable": boolean
+}
+
+export type MotionApproval = {
+  "fingerprint": string
+  "preview_start_sec": number
+  "preview_duration_sec": number
+  "approved_at": string
+}
+
+export type MotionPreviewRecord = {
+  "fingerprint": string
+  "start_sec": number
+  "duration_sec": number
+  "sha256": string
+  "file_url": string
+}
+
+export type MotionPreviewRequest = {
+  "revision": number
+  "start_sec": number
 }
 
 export type Mp3EncodingSettings = {
@@ -6118,7 +6138,7 @@ export type UpdateLoraDatasetSampleRequest = {
 export type UpdateVideoProjectRequest = {
   "revision": number
   "name"?: (string | null)
-  "mode"?: ("generated" | "cover" | "visualizer" | null)
+  "mode"?: ("generated" | "cover" | "visualizer" | "motion" | null)
   "direction"?: (string | null)
   "character_lock"?: (boolean | null)
   "seed"?: (number | null)
@@ -6381,7 +6401,7 @@ export type VideoProject = {
   "track_title": string
   "name": string
   "preset"?: "none" | "reel"
-  "mode"?: "generated" | "cover" | "visualizer"
+  "mode"?: "generated" | "cover" | "visualizer" | "motion"
   "direction"?: string
   "character_lock"?: boolean
   "character_id"?: (string | null)
@@ -6403,6 +6423,8 @@ export type VideoProject = {
   "markers"?: Array<VideoMarker>
   "analysis"?: (VideoSongAnalysis | null)
   "lyric_timing"?: (LyricTimingReport | null)
+  "motion_preview"?: (MotionPreviewRecord | null)
+  "motion_approval"?: (MotionApproval | null)
   "job"?: (VideoProjectJob | null)
   "file_url"?: string
   "poster_url"?: string
@@ -6415,7 +6437,9 @@ export type VideoProject = {
 
 export type VideoProjectJob = {
   "id": string
-  "operation": "preview" | "render" | "export"
+  "operation": "preview" | "render" | "export" | "motion_preview"
+  "window_start_sec"?: number
+  "motion_fingerprint"?: string
   "status": "queued" | "running" | "ready" | "failed" | "cancelled"
   "shot_ids"?: Array<string>
   "phase"?: string
@@ -6462,7 +6486,7 @@ export type VideoReadinessResponse = {
   "analysis_ready": boolean
   "overlay_ready": boolean
   "options": Array<VideoEngineOption>
-  "modes": Array<"generated" | "cover" | "visualizer">
+  "modes": Array<"generated" | "cover" | "visualizer" | "motion">
   "warnings": Array<string>
 }
 
@@ -6613,7 +6637,7 @@ export type VideoVariant = {
   "prompt"?: string
   "settings"?: VideoProjectSettings
   "provider_config"?: ((LocalVideoProviderConfig | OpenRouterVideoProviderConfig) & { "provider": "local" | "openrouter" })
-  "mode"?: "generated" | "cover" | "visualizer"
+  "mode"?: "generated" | "cover" | "visualizer" | "motion"
   "reference_id"?: (string | null)
   "reference_strength"?: number
   "source_fingerprint"?: string
@@ -11323,6 +11347,73 @@ const schemas = {
     ],
     "type": "object"
   },
+  "MotionApproval": {
+    "additionalProperties": false,
+    "properties": {
+      "fingerprint": {
+        "pattern": "^[0-9a-f]{64}$",
+        "type": "string"
+      },
+      "preview_start_sec": {
+        "maximum": 21600,
+        "minimum": 0,
+        "type": "number"
+      },
+      "preview_duration_sec": {
+        "exclusiveMinimum": 0,
+        "maximum": 4,
+        "type": "number"
+      },
+      "approved_at": {
+        "maxLength": 40,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "fingerprint",
+      "preview_start_sec",
+      "preview_duration_sec",
+      "approved_at"
+    ],
+    "type": "object"
+  },
+  "MotionPreviewRecord": {
+    "additionalProperties": false,
+    "properties": {
+      "fingerprint": {
+        "pattern": "^[0-9a-f]{64}$",
+        "type": "string"
+      },
+      "start_sec": {
+        "maximum": 21600,
+        "minimum": 0,
+        "type": "number"
+      },
+      "duration_sec": {
+        "exclusiveMinimum": 0,
+        "maximum": 4,
+        "type": "number"
+      },
+      "sha256": {
+        "pattern": "^[0-9a-f]{64}$",
+        "type": "string"
+      },
+      "file_url": {
+        "maxLength": 200,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "fingerprint",
+      "start_sec",
+      "duration_sec",
+      "sha256",
+      "file_url"
+    ],
+    "type": "object"
+  },
   "OpenRouterReceipt": {
     "additionalProperties": false,
     "properties": {
@@ -11853,8 +11944,17 @@ const schemas = {
         "enum": [
           "preview",
           "render",
-          "export"
+          "export",
+          "motion_preview"
         ],
+        "type": "string"
+      },
+      "window_start_sec": {
+        "maximum": 21600,
+        "minimum": 0,
+        "type": "number"
+      },
+      "motion_fingerprint": {
         "type": "string"
       },
       "status": {
@@ -12268,7 +12368,8 @@ const schemas = {
         "enum": [
           "generated",
           "cover",
-          "visualizer"
+          "visualizer",
+          "motion"
         ],
         "type": "string"
       },
@@ -12386,7 +12487,8 @@ const schemas = {
         "enum": [
           "generated",
           "cover",
-          "visualizer"
+          "visualizer",
+          "motion"
         ],
         "type": "string"
       },
@@ -12523,6 +12625,26 @@ const schemas = {
         "anyOf": [
           {
             "$ref": "#/$defs/LyricTimingReport"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "motion_preview": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/MotionPreviewRecord"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "motion_approval": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/MotionApproval"
           },
           {
             "type": "null"
@@ -12731,7 +12853,8 @@ const schemas = {
         "enum": [
           "generated",
           "cover",
-          "visualizer"
+          "visualizer",
+          "motion"
         ],
         "type": "string"
       },
@@ -12838,7 +12961,8 @@ const schemas = {
             "enum": [
               "generated",
               "cover",
-              "visualizer"
+              "visualizer",
+              "motion"
             ],
             "type": "string"
           },
@@ -12982,6 +13106,25 @@ const schemas = {
     },
     "required": [
       "revision"
+    ],
+    "type": "object"
+  },
+  "MotionPreviewRequest": {
+    "additionalProperties": false,
+    "properties": {
+      "revision": {
+        "minimum": 1,
+        "type": "integer"
+      },
+      "start_sec": {
+        "maximum": 21600,
+        "minimum": 0,
+        "type": "number"
+      }
+    },
+    "required": [
+      "revision",
+      "start_sec"
     ],
     "type": "object"
   },
@@ -13979,7 +14122,8 @@ const schemas = {
           "enum": [
             "generated",
             "cover",
-            "visualizer"
+            "visualizer",
+            "motion"
           ],
           "type": "string"
         },
@@ -47818,6 +47962,14 @@ function isVideoRevisionRequest(value: unknown): value is VideoRevisionRequest {
 }
 export function parseVideoRevisionRequest(value: unknown): VideoRevisionRequest {
   if (!isVideoRevisionRequest(value)) throw new TypeError("Invalid VideoRevisionRequest response")
+  return value
+}
+
+function isMotionPreviewRequest(value: unknown): value is MotionPreviewRequest {
+  return decodeSchema(schemas.MotionPreviewRequest, value, schemas)
+}
+export function parseMotionPreviewRequest(value: unknown): MotionPreviewRequest {
+  if (!isMotionPreviewRequest(value)) throw new TypeError("Invalid MotionPreviewRequest response")
   return value
 }
 

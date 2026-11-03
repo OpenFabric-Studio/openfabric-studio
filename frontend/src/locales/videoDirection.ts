@@ -10,6 +10,7 @@ export const videoDirectionEn = {
   generatedHint: 'Create new scenes from your visual direction and shot descriptions.',
   coverHint: 'Add gentle camera motion to an uploaded image.',
   visualizerHint: 'Pair your image with an audio-reactive visualizer.',
+  motionHint: 'Move one cover image with the song, beat bars, and the titles and lyrics you time.',
   selected: 'Selected',
   advanced: 'Advanced options',
   setup: 'Model and setup details',

@@ -798,6 +798,9 @@ def update(project_id: str, body: UpdateVideoProjectRequest) -> VideoProject:
         ):
             project.file_url = ""
             project.poster_url = ""
+        from .video_motion import sync_motion_approval
+
+        sync_motion_approval(document, before)
 
     return mutate(project_id, change, revision=body.revision)
 
@@ -821,6 +824,8 @@ def duplicate(project_id: str, body: VideoRevisionRequest) -> VideoProject:
         copied.project.created_at = now()
         copied.project.updated_at = now()
         copied.project.job = None
+        copied.project.motion_preview = None
+        copied.project.motion_approval = None
         copied.project.file_url = ""
         copied.project.poster_url = ""
         copied.worker = None
@@ -1035,6 +1040,9 @@ async def _upload_reference(
         temporary.replace(output.with_suffix('.original'))
 
         def change(document: StoredVideoProject) -> None:
+            from .video_motion import sync_motion_approval
+
+            before = document.project.model_copy(deep=True)
             if len(document.project.references) >= 6:
                 raise VideoProjectError("too_many_references")
             document.reference_paths[reference_id] = str(output.relative_to(root))
@@ -1048,6 +1056,7 @@ async def _upload_reference(
                     url=f"/api/videos/projects/{project_id}/references/{reference_id}",
                 )
             )
+            sync_motion_approval(document, before)
 
         result = mutate(project_id, change, revision=revision)
         published = True

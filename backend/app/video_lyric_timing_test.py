@@ -216,3 +216,45 @@ class LyricTimingTests(unittest.TestCase):
                     missing = client.post(f"/api/videos/projects/{project['id']}/align-lyrics", json={"revision": body["revision"]})
                 self.assertEqual(missing.status_code, 400, missing.text)
                 self.assertEqual(missing.json()["detail"], "whisper_missing")
+
+    def test_new_lyric_timings_invalidate_motion_approval_and_previous_video(self) -> None:
+        from app import video_projects as store
+        from app.api.routes_videos import router
+        from app.video_contracts import MotionApproval, MotionPreviewRecord, VideoProject
+        from app.video_lyric_align import TimedWord
+        from app.video_motion import template_fingerprint
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            audio = root / 'song.wav'
+            audio.write_bytes(b'song')
+            application = FastAPI()
+            application.include_router(router)
+            track = {'id': 1, 'title': 'Song', 'audio_path': str(audio), 'duration_ms': 8000,
+                'lyrics': 'Hello there', 'stems_json': None}
+            with patch.object(store, 'DATA_DIR', root), patch.object(store.db, 'get_track', return_value=track), \
+                    patch('app.video_jobs._probe_duration', new=AsyncMock(return_value=8)), TestClient(application) as client:
+                response = client.post('/api/videos/projects', json={'track_id': 1})
+                self.assertEqual(response.status_code, 200, response.text)
+                created = VideoProject.model_validate_json(response.content)
+
+                def approve(document: store.StoredVideoProject) -> None:
+                    project = document.project
+                    project.mode = 'motion'
+                    fingerprint = template_fingerprint(document)
+                    project.motion_preview = MotionPreviewRecord(fingerprint=fingerprint, start_sec=0,
+                        duration_sec=4, sha256='a' * 64, file_url='/old-proof.mp4')
+                    project.motion_approval = MotionApproval(fingerprint=fingerprint, preview_start_sec=0,
+                        preview_duration_sec=4, approved_at='2026-11-03')
+                    project.file_url = '/old-video.mp4'
+                    project.poster_url = '/old-poster.jpg'
+
+                approved = store.mutate(created.id, approve, revision=created.revision)
+                with patch('app.video_lyric_timing.transcribe_words', new=AsyncMock(return_value=[
+                        TimedWord('Hello', 0.2, 0.6), TimedWord('there', 0.6, 1.1)])):
+                    result = client.post(f'/api/videos/projects/{approved.id}/align-lyrics', json={'revision': approved.revision})
+                self.assertEqual(result.status_code, 200, result.text)
+                timed = VideoProject.model_validate_json(result.content)
+                self.assertIsNone(timed.motion_preview)
+                self.assertIsNone(timed.motion_approval)
+                self.assertEqual((timed.file_url, timed.poster_url), ('', ''))
+                self.assertEqual(timed.overlays[0].text, 'Hello there')

@@ -11,10 +11,10 @@ import { parseAudiobookPassagesResponse, parseCreateDialogueReelRequest, parseRe
 import type { AudiobookPassagesResponse, CreateDialogueReelRequest, RefreshDialogueCueRequest, CharacterDatasetReview, ReviewCharacterAdapterRequest } from './contracts'
 import type { VideoJobResponse, VideoPlanResponse, VideoShot as BackendVideoShot } from './contracts'
 import { parseVideoReadinessResponse, parseVideoProject, parseVideoProjectsResponse, parseCreateVideoProjectRequest, parseUpdateVideoProjectRequest,
-  parseVideoRenderRequest, parseVideoRevisionRequest, parseApproveVideoVariantRequest, parseVideoExportRequest,
+  parseVideoRenderRequest, parseVideoRevisionRequest, parseMotionPreviewRequest, parseApproveVideoVariantRequest, parseVideoExportRequest,
   parseVideoSpeechLineRequest, parseApplyVideoCharacterRequest, parseApplyVideoCharacterAdapterRequest, parseVideoCharacter, parseVideoCharactersResponse, parseVideoCharacterTrainingJob, parseVideoCharacterTrainingResponse, parseVideoCharacterTrainerStatus, parseVideoCharacterTrainerSettingsRequest } from './contracts'
 import type { VideoReadinessResponse, VideoProject, VideoProjectsResponse, CreateVideoProjectRequest, UpdateVideoProjectRequest,
-  VideoRenderRequest, VideoRevisionRequest, ApproveVideoVariantRequest, VideoExportRequest, VideoSpeechLineRequest,
+  VideoRenderRequest, VideoRevisionRequest, MotionPreviewRequest, ApproveVideoVariantRequest, VideoExportRequest, VideoSpeechLineRequest,
   ApplyVideoCharacterRequest, VideoCharacter, VideoCharactersResponse, VideoCharacterTrainingJob, VideoCharacterTrainingResponse, VideoCharacterTrainerStatus } from './contracts'
 
 export type VideoJob = VideoJobResponse
@@ -153,6 +153,14 @@ export async function clearVideoSpeech(id: string, body: VideoRevisionRequest, s
 
 export async function previewVideoProject(id: string, body: VideoRenderRequest, signal?: AbortSignal): Promise<VideoProject> {
   return projectPost(id, 'preview', parseVideoRenderRequest(body), signal)
+}
+
+export async function previewMotionTemplate(id: string, body: MotionPreviewRequest, signal?: AbortSignal): Promise<VideoProject> {
+  return projectPost(id, 'motion-preview', parseMotionPreviewRequest(body), signal)
+}
+
+export async function approveMotionTemplate(id: string, body: VideoRevisionRequest, signal?: AbortSignal): Promise<VideoProject> {
+  return projectPost(id, 'motion-approve', parseVideoRevisionRequest(body), signal)
 }
 
 export async function renderVideoProject(id: string, body: VideoRenderRequest, signal?: AbortSignal): Promise<VideoProject> {

@@ -2,10 +2,16 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import { createApp, h, nextTick, ref, type App } from 'vue'
 import { createI18n } from 'vue-i18n'
+import { createMemoryHistory, createRouter } from 'vue-router'
 import en from '../../locales/en'
 import { videoDirectionEn } from '../../locales/videoDirection'
 import type { VideoProject, VideoReadinessResponse } from '../../api/contracts'
 import type { VideoDraft } from './useVideoWorkspace'
+
+vi.mock('../../api/openrouter', () => ({
+  getProviderCatalog: vi.fn().mockResolvedValue({ models: [] }),
+  refreshProviderCatalog: vi.fn().mockResolvedValue({ models: [] }),
+}))
 import { videoProjectFixture, videoReadinessFixture } from './videoFixtures'
 import VideoDirectionPanel from './VideoDirectionPanel.vue'
 
@@ -18,18 +24,20 @@ function draftFixture(mode: VideoDraft['mode'] = 'generated'): VideoDraft {
     export_settings: { aspect: 'landscape', quality: 'standard', include_overlays: true }, shots: [], markers: [], overlays: [] }
 }
 async function flush() { await nextTick(); await nextTick() }
-async function mount(options: { mode?: VideoDraft['mode']; project?: VideoProject; readiness?: VideoReadinessResponse | null; readOnly?: boolean; canAnalyze?: boolean } = {}) {
+async function mount(options: { mode?: VideoDraft['mode']; project?: VideoProject; provider?: VideoDraft['provider_config']; readiness?: VideoReadinessResponse | null; readOnly?: boolean; canAnalyze?: boolean } = {}) {
   const draft = ref(draftFixture(options.mode))
+  if (options.provider) draft.value.provider_config = options.provider
   const project = ref(options.project ?? videoProjectFixture())
   const readiness = ref(options.readiness === undefined ? videoReadinessFixture : options.readiness)
   const readOnly = ref(options.readOnly ?? false)
   const canAnalyze = ref(options.canAnalyze ?? true)
   const analyze = vi.fn(), advance = vi.fn(), duplicate = vi.fn(), upload = vi.fn<(file: File) => void>()
   const i18n = createI18n({ legacy: false, locale: 'en', messages: { en: { ...en, videoDirection: videoDirectionEn } } })
+  const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/', component: { render: () => h('div') } }, { path: '/settings', component: { render: () => h('div') } }] })
   app = createApp({ render: () => h(VideoDirectionPanel, { modelValue: draft.value, 'onUpdate:modelValue': (value: VideoDraft) => { draft.value = value },
     project: project.value, readiness: readiness.value, readOnly: readOnly.value, canAnalyze: canAnalyze.value,
     onAnalyze: analyze, onContinue: advance, onDuplicate: duplicate, onUpload: upload }) })
-  app.use(i18n).mount(document.body.appendChild(document.createElement('div')))
+  app.use(i18n).use(router).mount(document.body.appendChild(document.createElement('div')))
   await flush()
   return { draft, project, readiness, readOnly, canAnalyze, analyze, advance, duplicate, upload }
 }
@@ -55,17 +63,28 @@ async function selectFile(file: File) {
   await flush()
 }
 
-it('presents three named approach buttons with selected state and purpose', async () => {
+it('presents four named approach buttons with selected state and purpose', async () => {
   await mount()
   const choices = document.querySelectorAll('[data-video-approach]')
-  expect(choices).toHaveLength(3)
+  expect(choices).toHaveLength(4)
   expect(button('Generated scenes').getAttribute('aria-pressed')).toBe('true')
   expect(button('Animated cover').getAttribute('aria-pressed')).toBe('false')
   expect(button('Audio visualizer').getAttribute('aria-pressed')).toBe('false')
+  expect(button('Motion template').getAttribute('aria-pressed')).toBe('false')
   expect(document.querySelector('[role=tablist]')).toBeNull()
   expect(button('Generated scenes').textContent).toContain('Create new scenes')
   expect(button('Animated cover').textContent).toContain('gentle camera motion')
   expect(button('Audio visualizer').textContent).toContain('audio-reactive')
+  expect(button('Motion template').textContent).toContain('beat bars')
+})
+
+it.each([
+  { gate: 'silent picture', project: videoProjectFixture(undefined, null) },
+  { gate: 'reel', project: { ...videoProjectFixture(), preset: 'reel' as const } },
+  { gate: 'cloud', provider: { provider: 'openrouter' as const, model_id: 'vendor/model', size: '1280x720', generate_audio: false as const } },
+])('shows only generated scenes for a $gate', async ({ project, provider }) => {
+  await mount({ project, provider })
+  expect([...document.querySelectorAll('[data-video-approach]')].map((node) => node.getAttribute('data-video-approach'))).toEqual(['generated'])
 })
 
 it('keeps direction and model visible while moving generation tuning and duplication into closed disclosures', async () => {
@@ -82,7 +101,7 @@ it('keeps direction and model visible while moving generation tuning and duplica
   expect(details('Model and setup details').open).toBe(false)
 })
 
-it.each(['cover', 'visualizer'] as const)('omits ignored generation controls in %s while keeping image, size and seed controls', async mode => {
+it.each(['cover', 'visualizer', 'motion'] as const)('omits ignored generation controls in %s while keeping image, size and seed controls', async mode => {
   await mount({ mode })
   for (const selector of ['[data-video-direction-prompt]', '[data-video-model]', '[data-video-denoise]', '[data-video-refine]', '[data-video-guidance]', '[data-video-negative]']) {
     expect(document.querySelector(selector)).toBeNull()
