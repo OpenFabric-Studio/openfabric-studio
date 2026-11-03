@@ -210,6 +210,32 @@ it('ignores a training-source upload response after the selected voice changes',
   expect(container.textContent).not.toContain('Saved 1 files')
 })
 
+it('keeps observing builds after navigating away from a pending source upload', async () => {
+  const request = deferred<VoiceUploadResponse>()
+  const other: VoiceProfileResponse = { ...voiceProfile('abcdef1234567890abcdef1234567890'), name: 'Other voice', status: 'training' }
+  vi.mocked(api.listVoices).mockResolvedValue([voiceProfile(), other])
+  vi.mocked(api.uploadRecordings).mockReturnValue(request.promise)
+  const container = await mount()
+  const fileInput = container.querySelector('input[type=file]')
+  if (!(fileInput instanceof HTMLInputElement)) throw new Error('Missing training input')
+  const transfer = new DataTransfer()
+  transfer.items.add(new File(['audio'], 'new.wav', { type: 'audio/wav' }))
+  Object.defineProperty(fileInput, 'files', { value: transfer.files })
+  fileInput.dispatchEvent(new Event('change', { bubbles: true }))
+  await settle()
+  const signal = vi.mocked(api.uploadRecordings).mock.calls[0]?.[2]
+  const otherButton = [...container.querySelectorAll('button')].find(item => item.textContent?.includes('Other voice'))
+  if (!otherButton) throw new Error('Missing other voice')
+  otherButton.click()
+  await settle()
+  expect(signal?.aborted).toBe(true)
+  await vi.advanceTimersByTimeAsync(2000)
+  expect(api.listVoices).toHaveBeenCalledTimes(2)
+  request.resolve({ voice: voiceProfile(), saved: ['new.wav'], skipped: [] })
+  await settle()
+  expect(container.textContent).not.toContain('Saved 1 files')
+})
+
 it('keeps the newly created voice upload busy until its files finish saving', async () => {
   const request = deferred<VoiceUploadResponse>()
   vi.mocked(api.listVoices).mockResolvedValue([])

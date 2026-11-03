@@ -242,11 +242,12 @@ const poll = createPollingLoop(async (context) => {
   return voices.value.some((voice) => isVoiceActive(voice.status))
 }, 2000)
 function schedule() {
-  if (!alive) return
+  if (!alive || uploading.value || deleting.value) return
   if (voices.value.some((voice) => isVoiceActive(voice.status))) {
     poll.start(false)
   } else poll.stop()
 }
+watch(() => creatingNew.value ? '__new__' : selectedId.value ?? '', schedule)
 
 async function loadVoices(showSpinner: boolean, context: PollContext) {
   if (showSpinner) loading.value = true
