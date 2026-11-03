@@ -222,6 +222,8 @@ def _open_db() -> sqlite3.Connection:
             migrate_music_analysis(_db)
             from .beat_store import migrate as migrate_beats
             migrate_beats(_db)
+            from .beat_prompt import migrate as migrate_beat_prompt
+            migrate_beat_prompt(_db)
             from .beat_projects import migrate as migrate_music_projects
             migrate_music_projects(_db)
             from .replacement_store import migrate as migrate_replacement

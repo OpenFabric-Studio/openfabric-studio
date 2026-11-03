@@ -190,7 +190,8 @@ class EditingTests(unittest.IsolatedAsyncioTestCase):
                 return httpx.Response(200, json=image_metadata(0.05))
             return httpx.Response(200, json={'data': []})
         result = await OpenRouterClient(transport=httpx.MockTransport(serve)).refresh_catalog()
-        self.assertEqual(len(calls), 4)
+        self.assertEqual(len(calls), 5)
+        self.assertIn('https://openrouter.ai/api/v1/models/openai/gpt-4.1-mini/endpoints', calls)
         self.assertEqual(catalog.require_model(IMAGE_MODEL, 'image').prices[0].rate_usd, 0.05)
         self.assertEqual(len(result.models), 2)
 

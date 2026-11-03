@@ -419,6 +419,15 @@ def redo_project(project_id: str, body: VideoRevisionRequest) -> VideoProject:
         _project_error(exc)
 
 
+@router.post("/projects/{project_id}/align-lyrics", response_model=VideoProject)
+async def align_project_lyrics(project_id: str, body: VideoRevisionRequest) -> VideoProject:
+    from .. import video_lyric_timing
+    try:
+        return await video_lyric_timing.time_lyrics(project_id, body)
+    except projects.VideoProjectError as exc:
+        _project_error(exc)
+
+
 @router.post("/projects/{project_id}/analyze", response_model=VideoProject)
 async def analyze_project(project_id: str, body: VideoRevisionRequest) -> VideoProject:
     try:

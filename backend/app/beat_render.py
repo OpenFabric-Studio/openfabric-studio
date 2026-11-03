@@ -162,6 +162,8 @@ def _gm_binary_path() -> Path:
 
 def _gm_known_good(binary: Path, script: Path) -> bool:
     """Accept only a private binary this user owns. A pre-existing temp path is never run."""
+    if sys.platform != 'darwin':
+        return False
     try:
         if binary.is_symlink() or not binary.is_file():
             return False

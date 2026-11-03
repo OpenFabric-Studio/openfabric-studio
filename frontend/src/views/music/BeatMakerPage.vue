@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import BeatPresetBrowser from './BeatPresetBrowser.vue'
+import BeatPromptPanel from './BeatPromptPanel.vue'
 import PaginationBar from '../../components/shared/PaginationBar.vue'
 import ProgressBar from '../../components/shared/ProgressBar.vue'
 import SpeechAudioPreview from '../voice/SpeechAudioPreview.vue'
@@ -43,7 +44,8 @@ function chooseStyle(value: (typeof easyStyles)[number]) {
   easyFeel.value = value === 'house' || value === 'disco' || value === 'techno' || value === 'rock' || value === 'pop' || value === 'drums' ? 'straight' : 'swing'
 }
 function onStyleChange(event: Event) {
-  const value = event.target instanceof HTMLSelectElement ? easyStyles.find(item => item === event.target.value) : undefined
+  const target = event.target
+  const value = target instanceof HTMLSelectElement ? easyStyles.find(item => item === target.value) : undefined
   if (value) chooseStyle(value)
 }
 const batch = ref<BeatDocumentSummary[] | null>(null)
@@ -65,6 +67,7 @@ const estimate = ref<BeatStoragePreview | null>(null), renderRequest = ref<BeatJ
 const manifestFile = ref<File | null>(null), archiveFile = ref<File | null>(null)
 let alive = true, generation = 0, readGeneration = 0
 let controller: AbortController | null = null, polling: AbortController | null = null, timer: ReturnType<typeof setTimeout> | null = null
+let pendingPromptBeats: BeatDocumentSummary[] | null = null
 const now = ref(Date.now())
 let clock: ReturnType<typeof setInterval> | null = null
 const dirty = computed(() => !!draft.value && JSON.stringify(draft.value) !== JSON.stringify(saved.value))
@@ -296,6 +299,20 @@ function openBeat(id: string) {
   if (dirty.value) { notice.value = t('beats.unsaved'); return }
   void load(id)
 }
+function openPromptBeat(id: string) { setMode('advanced'); openBeat(id) }
+async function acceptPromptBeats(items: BeatDocumentSummary[]) {
+  if (!alive || !items.length) return
+  if (busy.value) { pendingPromptBeats = items; return }
+  const keepDraft = dirty.value, { token, signal } = begin()
+  batch.value = items; resetPage()
+  notice.value = t(keepDraft ? 'beats.easy.keptDraft' : 'beats.easy.created', { count: items.length })
+  try {
+    const listed = await api.listBeats(signal)
+    if (current(token)) documents.value = listed.documents
+  } catch (reason: unknown) { if (current(token)) error.value = safeError(reason, 'beats.loadFailed') }
+  finally { finish(token) }
+}
+watch(busy, value => { if (!value && pendingPromptBeats) { const items = pendingPromptBeats; pendingPromptBeats = null; void acceptPromptBeats(items) } })
 async function removeListed(item: BeatDocumentSummary) {
   if (busy.value || (saved.value?.id === item.id && dirty.value)) {
     if (saved.value?.id === item.id && dirty.value) notice.value = t('beats.unsaved')
@@ -338,13 +355,24 @@ async function createEasy() {
   } catch (reason: unknown) { if (current(token)) error.value = safeError(reason, 'beats.saveFailed') }
   finally { finish(token) }
 }
-async function renderBatch() {
-  const items = batch.value
+async function renderItems(items: BeatDocumentSummary[] | null) {
   if (!items?.length || busy.value) return
+  if (items.some(item => item.id === saved.value?.id && dirty.value)) { notice.value = t('beats.unsaved'); return }
   const { token, signal } = begin()
   let started = 0
+  notice.value = t('beats.easy.rendering', { started, count: items.length })
   try {
+    const listed = await api.listBeats(signal)
+    if (!current(token)) return
+    documents.value = listed.documents
+    const latest: BeatDocumentSummary[] = []
     for (const item of items) {
+      const savedItem = listed.documents.find(entry => entry.id === item.id)
+      if (!savedItem) { error.value = t('beats.errors.beat_not_found'); return }
+      latest.push(savedItem)
+    }
+    if (batch.value) batch.value = batch.value.map(item => listed.documents.find(entry => entry.id === item.id) ?? item)
+    for (const item of latest) {
       const request: BeatJobRequest = { beat_id: item.id, expected_revision: item.revision, mode: 'full', preview_pattern_id: null, submission_key: crypto.randomUUID().replaceAll('-', ''), midi_approximation: false }
       const space = await api.previewBeatStorage(item.id, request, signal)
       if (!current(token)) return
@@ -352,11 +380,16 @@ async function renderBatch() {
       const job = await api.renderBeat(item.id, request, signal)
       if (!current(token)) return
       started += 1
+      notice.value = t('beats.easy.rendering', { started, count: items.length })
       jobs.value = [job, ...jobs.value.filter(existing => existing.id !== job.id)]
     }
-    if (current(token)) { notice.value = t('beats.easy.rendering', { started, count: items.length }); schedulePolling() }
-  } catch (reason: unknown) { if (current(token)) error.value = safeError(reason, 'beats.renderFailed') }
-  finally { finish(token) }
+    if (current(token)) notice.value = t('beats.easy.rendering', { started, count: items.length })
+  } catch (reason: unknown) {
+    if (current(token)) {
+      error.value = reason instanceof ApiError && reason.message === 'beat_queue_full' ? t('beats.errors.beat_queue_full') : safeError(reason, 'beats.renderFailed')
+      void refreshJobs()
+    }
+  } finally { finish(token); if (current(token)) schedulePolling() }
 }
 async function reviewRender(mode: BeatJobRequest['mode']) {
   if (busy.value || dirty.value || !saved.value || !pattern.value || !kit.value) return
@@ -435,11 +468,14 @@ onBeforeUnmount(() => { alive = false; generation++; controller?.abort(); stopPo
 
 <template>
   <div class="min-w-0 space-y-5" :aria-busy="busy">
-    <div class="flex flex-wrap items-start justify-between gap-3"><div><h2 class="text-xl font-semibold">{{ t('beats.title') }}</h2><p class="mt-2 max-w-3xl text-sm text-text-dim">{{ mode === 'easy' ? t('beats.easy.intro') : t('beats.intro') }}</p></div><div class="flex flex-wrap gap-2" role="group" :aria-label="t('beats.modeHint')"><button type="button" class="beat-button" :aria-pressed="mode === 'easy'" :class="mode === 'easy' ? 'border-accent2 bg-accent1/15' : ''" @click="setMode('easy')">{{ t('beats.easyMode') }}</button><button type="button" class="beat-button" :aria-pressed="mode === 'advanced'" :class="mode === 'advanced' ? 'border-accent2 bg-accent1/15' : ''" @click="setMode('advanced')">{{ t('beats.advancedMode') }}</button></div></div>
+    <div class="flex flex-wrap items-start justify-between gap-3"><div><h2 class="text-xl font-semibold">{{ t('beats.title') }}</h2><p class="mt-2 max-w-3xl text-sm text-text-dim">{{ mode === 'easy' ? t('beats.prompt.intro') : t('beats.intro') }}</p></div><div class="flex flex-wrap gap-2" role="group" :aria-label="t('beats.modeHint')"><button type="button" class="beat-button" :aria-pressed="mode === 'easy'" :class="mode === 'easy' ? 'border-accent2 bg-accent1/15' : ''" @click="setMode('easy')">{{ t('beats.easyMode') }}</button><button type="button" class="beat-button" :aria-pressed="mode === 'advanced'" :class="mode === 'advanced' ? 'border-accent2 bg-accent1/15' : ''" @click="setMode('advanced')">{{ t('beats.advancedMode') }}</button></div></div>
     <p v-if="loading" role="status">{{ t('beats.loading') }}</p><p v-else-if="busy" role="status" class="text-sm text-text-dim">{{ t('beats.busy') }}</p>
     <p v-if="error" role="alert" class="text-sm text-status-failed">{{ error }}</p><p v-if="notice" role="status" class="text-sm text-accent2">{{ notice }}</p>
     <BeatPresetBrowser v-if="mode === 'advanced'" :disabled="busy || dirty" @candidate="createPreset" />
-    <section v-if="mode === 'easy'" class="space-y-4 rounded-xl border border-border bg-panel p-4">
+    <BeatPromptPanel v-if="mode === 'easy'" :kits="kits" :disabled="busy" @created="acceptPromptBeats" @render="renderItems" @open="openPromptBeat" />
+    <details v-if="mode === 'easy'" class="space-y-4 rounded-xl border border-border bg-panel p-4">
+      <summary class="min-h-11 cursor-pointer py-2 font-semibold">{{ t('beats.prompt.manual') }}</summary>
+      <p class="text-sm text-text-dim">{{ t('beats.easy.intro') }}</p>
       <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
         <label class="beat-label"><span>{{ t('beats.easy.name') }}</span><input v-model="easyName" class="beat-input" maxlength="120" :placeholder="t('beats.easy.defaultName')" :disabled="busy"></label>
         <div class="beat-label"><span>{{ t('beats.easy.tempo') }}</span><div class="flex flex-wrap gap-2" role="group" :aria-label="t('beats.easy.tempo')"><button v-for="value in easyTempos" :key="value" type="button" class="beat-button" :aria-pressed="easyTempo === value" :class="easyTempo === value ? 'border-accent2 bg-accent1/25 text-text' : ''" @click="easyTempo = value">{{ t(`beats.easy.tempos.${value}`) }}</button></div></div>
@@ -451,8 +487,9 @@ onBeforeUnmount(() => { alive = false; generation++; controller?.abort(); stopPo
       </div>
       <p class="text-xs text-text-dim">{{ t('beats.easy.nameHint') }}</p>
       <p class="text-xs text-text-dim">{{ t('beats.easy.starterSounds') }}</p>
-      <div class="flex flex-wrap gap-2"><button type="button" class="beat-button border-accent2 bg-accent1/20 text-text" :disabled="busy || easyCount < 1 || easyCount > 10" @click="createEasy">{{ t('beats.easy.generate') }}</button><button v-if="batch?.length" type="button" class="beat-button" :disabled="busy" @click="renderBatch">{{ t('beats.easy.render') }}</button></div>
-    </section>
+      <div class="flex flex-wrap gap-2"><button type="button" class="beat-button border-accent2 bg-accent1/20 text-text" :disabled="busy || easyCount < 1 || easyCount > 10" @click="createEasy">{{ t('beats.easy.generate') }}</button><button v-if="batch?.length" type="button" class="beat-button" :disabled="busy" @click="renderItems(batch)">{{ t('beats.easy.render') }}</button></div>
+      <p v-if="busy" role="status" class="text-sm text-text-dim">{{ t('beats.busy') }}</p>
+    </details>
     <section class="space-y-2" :aria-label="t('beats.library')">
       <div class="flex flex-wrap items-center gap-2"><h3 class="font-semibold">{{ t('beats.library') }}</h3><span class="text-xs text-text-dim">{{ t('beats.libraryCount', { count: visibleBeats.length }) }} · {{ t('beats.renderCount', { count: jobs.length }) }}</span><label class="ml-auto min-w-40 flex-1 sm:max-w-xs"><span class="sr-only">{{ t('beats.librarySearch') }}</span><input v-model="libraryQuery" type="search" class="h-8 w-full rounded-md border border-border bg-panel-2 px-2 text-sm" :placeholder="t('beats.librarySearch')" @input="resetPage"></label><button type="button" class="beat-row" @click="refreshJobs">{{ t('beats.refresh') }}</button><button v-if="mode === 'advanced'" type="button" class="beat-row" :disabled="busy || dirty" @click="newBeat">{{ t('beats.new') }}</button><button type="button" class="beat-row" :aria-pressed="libraryCompact" @click="toggleLibrary">{{ libraryCompact ? t('beats.libraryComfortable') : t('beats.libraryCompact') }}</button></div>
       <p v-if="jobs.some(activeJob)" class="text-xs text-text-dim">{{ t('beats.ongoing') }}</p>
@@ -464,13 +501,16 @@ onBeforeUnmount(() => { alive = false; generation++; controller?.abort(); stopPo
             <button type="button" class="min-w-0 flex-1 truncate text-left text-sm" :class="saved?.id === item.id ? 'font-semibold text-accent2' : ''" :disabled="busy || saved?.id === item.id" @click="openBeat(item.id)">{{ item.title }}</button>
             <span class="shrink-0 text-xs text-text-dim">{{ item.bpm }}</span>
             <span v-if="!libraryCompact" class="hidden shrink-0 text-xs text-text-dim sm:inline">{{ t('beats.revision', { revision: item.revision }) }}</span>
+            <button type="button" class="beat-row" :disabled="busy || (saved?.id === item.id && dirty) || rendersFor(item.id).some(activeJob)" @click="renderItems([item])">{{ t('beats.renderAudio') }}</button>
             <button type="button" class="beat-row" :disabled="busy || (saved?.id === item.id && dirty)" @click="removeListed(item)">{{ t('beats.libraryRemove') }}</button>
           </div>
+          <p v-if="!rendersFor(item.id).length" class="pb-1 text-xs text-text-dim">{{ t('beats.patternOnlySaved') }}</p>
           <div v-for="job in rendersFor(item.id)" :key="job.id" class="space-y-1 border-t border-border py-1 pl-3">
             <div class="flex items-center gap-2 text-sm"><span class="shrink-0 text-xs text-text-dim">{{ jobStatus(job) }}</span><button v-if="job.error_code === 'beat_save_failed'" type="button" class="beat-row" :disabled="busy" @click="jobAction(job,'save')">{{ t('beats.retrySave') }}</button><button v-if="activeJob(job)" type="button" class="beat-row ml-auto" :disabled="busy" @click="jobAction(job,'cancel')">{{ t('beats.cancel') }}</button><button v-else type="button" class="beat-row ml-auto" :disabled="busy" @click="removeRender(job)">{{ t('beats.removeRender') }}</button></div>
             <ProgressBar v-if="activeJob(job)" :value="renderPercent(job)" />
             <p v-if="activeJob(job)" class="text-xs text-text-dim">{{ renderPercent(job) === null ? t('beats.renderWaiting') : t('beats.renderProgress', { percent: renderPercent(job) }) }} · {{ t('beats.elapsed', { seconds: elapsed(job) }) }}<template v-if="eta(job) !== null"> · {{ t('beats.eta', { seconds: eta(job) }) }}</template></p>
             <p v-if="job.error_code" role="status" class="text-xs text-status-warning">{{ t(`beats.errors.${job.error_code}`) }}</p>
+            <p v-if="fileUrl(job,'mix') && job.manifest" class="text-xs text-text-dim">{{ t('beats.audioReady', { seconds: (job.manifest.frames / (job.manifest.sample_rate_hz ?? 48000)).toFixed(2) }) }}</p>
             <SpeechAudioPreview v-if="fileUrl(job,'mix')" :src="fileUrl(job,'mix') ?? ''" :label="item.title" preload="none" />
             <template v-if="job.manifest">
               <p v-if="job.manifest.peak > 1" role="status" class="text-xs text-status-warning">{{ t('beats.clipWarning') }}</p>

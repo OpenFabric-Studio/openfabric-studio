@@ -18,6 +18,8 @@ import soundfile as sf
 from app import beat_render, db, export_provenance
 from app.beat_contracts import BeatError, BeatInstrumentManifest, BeatJobRequest, BeatStep
 from app.beat_contracts_test import document_fixture, manifest_fixture
+from app.beat_prompt_score import BeatPromptScore, score_document
+from app.beat_prompt_score_test import score_fixture
 
 
 class BeatRenderTests(unittest.TestCase):
@@ -62,6 +64,29 @@ class BeatRenderTests(unittest.TestCase):
                 self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), region.sha256)
                 self.assertEqual(region.terms.scope, 'samples')
         self.assertEqual(kit, beat_render.load_kit('procedural-core'))
+
+    def test_prompt_score_renders_its_actual_drum_and_bass_as_separate_audible_stems(self) -> None:
+        kit = beat_render.load_kit('procedural-core')
+        raw = score_fixture(chain=[{'pattern_id': 'B', 'repeats': 1, 'section_label': 'Test phrase'}]).model_dump()
+        for part in raw['parts']:
+            if part['instrument_id'] == 'drum':
+                part['instrument_id'] = 'kick'
+        document = score_document(BeatPromptScore.model_validate(raw), kit,
+            identifier='a' * 32, title='Actual prompt notes', seed=17)
+        request = BeatJobRequest(beat_id=document.id, expected_revision=0, mode='full', submission_key='d' * 32)
+        directory = beat_render.workspace('c' * 32, create=True) / 'output'
+        with patch.object(beat_render, 'system_drums_available', return_value=False), \
+                patch.object(beat_render, '_style_arrangement', side_effect=AssertionError('Prompt notes must not be replaced')):
+            rendered = beat_render.render(document, request, kit, 'c' * 32, directory)
+        stems = {item.lane_id: sf.read(directory / item.filename, dtype='float32', always_2d=True)[0]
+            for item in rendered.artifacts if item.kind == 'stem'}
+        self.assertGreater(float(np.max(np.abs(stems['bass']))), 0.001)
+        self.assertGreater(float(np.max(np.abs(stems['pulse']))), 0.001)
+        self.assertTrue(all(not np.any(audio) for lane, audio in stems.items() if lane not in {'bass', 'pulse'}))
+        mix_artifact = next(item for item in rendered.artifacts if item.kind == 'mix')
+        mix = sf.read(directory / mix_artifact.filename, dtype='float32', always_2d=True)[0]
+        self.assertTrue(np.array_equal(np.sum(np.stack(list(stems.values())), axis=0, dtype=np.float32), mix))
+        self.assertEqual(rendered.renderer_version, 'beat-render-v1')
 
     def test_exact_float_stems_and_onsets_through_block_boundary(self) -> None:
         kit = self.kit()

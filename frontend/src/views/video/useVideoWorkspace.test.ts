@@ -9,7 +9,7 @@ import { useVideoWorkspace } from './useVideoWorkspace'
 import { videoProjectFixture, videoTrack, videoReadinessFixture } from './videoFixtures'
 
 vi.mock('../../api/tracks', async (original) => ({ ...await original<typeof import('../../api/tracks')>(), listTracks: vi.fn() }))
-vi.mock('../../api/videos', async (original) => ({ ...await original<typeof import('../../api/videos')>(), listVideoProjects: vi.fn(), getVideoProject: vi.fn(), listVideos: vi.fn(), otherWorkBusy: vi.fn(), videoReadiness: vi.fn(), createVideoProject: vi.fn(), updateVideoProject: vi.fn(), analyzeVideoProject: vi.fn(), previewVideoProject: vi.fn(), renderVideoProject: vi.fn(), cancelVideoProject: vi.fn(), duplicateVideoProject: vi.fn(), uploadVideoReference: vi.fn(), approveVideoVariant: vi.fn(), resumeVideoProject: vi.fn(), exportVideoProject: vi.fn(), deleteVideoProject: vi.fn() }))
+vi.mock('../../api/videos', async (original) => ({ ...await original<typeof import('../../api/videos')>(), listVideoProjects: vi.fn(), getVideoProject: vi.fn(), listVideos: vi.fn(), otherWorkBusy: vi.fn(), videoReadiness: vi.fn(), createVideoProject: vi.fn(), updateVideoProject: vi.fn(), analyzeVideoProject: vi.fn(), timeVideoLyrics: vi.fn(), previewVideoProject: vi.fn(), renderVideoProject: vi.fn(), cancelVideoProject: vi.fn(), duplicateVideoProject: vi.fn(), uploadVideoReference: vi.fn(), approveVideoVariant: vi.fn(), resumeVideoProject: vi.fn(), exportVideoProject: vi.fn(), deleteVideoProject: vi.fn() }))
 let app: App | undefined
 let project: VideoProject
 beforeEach(() => {

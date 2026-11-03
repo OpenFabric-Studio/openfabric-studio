@@ -37,6 +37,7 @@ from app.music_analysis_contracts import MUSIC_ANALYSIS_CLIENT_MODELS
 from app.music_dsp_contracts import MUSIC_DSP_CLIENT_MODELS
 from app.music_artifact_contracts import MUSIC_ARTIFACT_CLIENT_MODELS
 from app.beat_contracts import BEAT_CLIENT_MODELS
+from app.beat_prompt_contracts import BEAT_PROMPT_CLIENT_MODELS
 from app.beat_preset_contracts import BEAT_PRESET_CLIENT_MODELS
 from app.beat_project_contracts import MUSIC_PROJECT_CLIENT_MODELS
 from app.replacement_contracts import REPLACEMENT_CLIENT_MODELS
@@ -70,6 +71,7 @@ ALL_MODELS.extend(MUSIC_ANALYSIS_CLIENT_MODELS)
 ALL_MODELS.extend(MUSIC_DSP_CLIENT_MODELS)
 ALL_MODELS.extend(MUSIC_ARTIFACT_CLIENT_MODELS)
 ALL_MODELS.extend(BEAT_CLIENT_MODELS)
+ALL_MODELS.extend(BEAT_PROMPT_CLIENT_MODELS)
 ALL_MODELS.extend(BEAT_PRESET_CLIENT_MODELS)
 ALL_MODELS.extend(MUSIC_PROJECT_CLIENT_MODELS)
 ALL_MODELS.extend(REPLACEMENT_CLIENT_MODELS)

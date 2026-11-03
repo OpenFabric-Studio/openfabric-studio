@@ -15,7 +15,7 @@ import httpx
 from pydantic import ValidationError
 from app import openrouter_catalog as catalog, openrouter_settings as settings, openrouter_requests as ledger, openrouter_client as client_module
 from app.openrouter_client import OpenRouterClient, OpenRouterError
-from app.openrouter_contracts import OpenRouterMusicRequest, OpenRouterVideoRequest, OpenRouterSpeechRequest, OpenRouterSettingsRequest, OpenRouterKeyRequest
+from app.openrouter_contracts import OpenRouterMusicRequest, OpenRouterQuoteRequest, OpenRouterVideoRequest, OpenRouterSpeechRequest, OpenRouterSettingsRequest, OpenRouterKeyRequest
 from app.contracts import JsonObject
 
 VIDEO={'data':[{'id':'google/veo-3.1-fast','name':'Veo Fast','supported_durations':[4,6,8], 'supported_sizes':['1280x720'],'supported_resolutions':['720p'],'supported_aspect_ratios':['16:9'], 'supported_frame_images':['first_frame'],'generate_audio':True,'seed':True,'pricing_skus':{'duration_seconds_without_audio':'0.10','duration_seconds_without_audio_720p':'0.08'}}]}
@@ -226,17 +226,160 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
         chunks=[{'id':'gen-test','choices':[{'index':0,'delta':{'audio':{'data':base64.b64encode(audio).decode(),'transcript':'Melody'}}}]},{'id':'gen-test','choices':[],'usage':{'cost':0.04}}]
         wire=''.join('data: '+json.dumps(chunk)+'\n\n' for chunk in chunks)+'data: [DONE]\n\n'
         def serve(request: httpx.Request) -> httpx.Response:
-            payload=json.loads(request.content); self.assertTrue(payload['stream']); self.assertEqual(payload['modalities'],['text','audio']); self.assertEqual(payload['audio'],{'format':'wav'})
+            payload=json.loads(request.content); self.assertTrue(payload['stream']); self.assertEqual(payload['modalities'],['text','audio']); self.assertEqual(payload['audio'],{'format':'mp3'})
             return httpx.Response(200,headers={'content-type':'text/event-stream'},content=wire.encode())
         body=OpenRouterMusicRequest(model='google/lyria-3-clip-preview',prompt='Melody'); quote=catalog.quote_music(body); receipt=ledger.prepare('job',quote)
         result=await OpenRouterClient(transport=httpx.MockTransport(serve)).complete_music(receipt.id,body,quote.id)
         self.assertEqual(result.data,audio); self.assertEqual(result.actual_cost_usd,0.04); self.assertEqual(ledger.get(receipt.id).state,'completed')
+
+    async def test_music_brief_only_prompt_preview_is_ordered_and_trimmed(self) -> None:
+        brief={'style':' soul ','mood':' warm ','bpm':90,'key':' D minor ','instruments':' piano ',
+            'vocals':' alto ','language':' Spanish ','lyrics':' Verse one\nVerse two ',
+            'structure':' verse, chorus ','desired_length':' about 2 minutes '}
+        body=OpenRouterMusicRequest.model_validate({'model':'google/lyria-3-clip-preview','brief':brief})
+        quote=catalog.quote_music(body)
+        expected='Style: soul\nMood: warm\nBPM: 90\nKey: D minor\nInstruments: piano\nVocals: alto\nLanguage: Spanish\nLyrics: Verse one\nVerse two\nStructure: verse, chorus\nDesired length: about 2 minutes'
+        self.assertEqual(quote.prompt_preview,expected)
+        self.assertEqual(catalog.music_parameters(body).text,expected)
+        self.assertNotIn('Verse one',repr(quote))
+
+    async def test_music_preserves_legacy_prompt_and_rejects_empty_or_combined_overflow(self) -> None:
+        legacy=OpenRouterMusicRequest(model='google/lyria-3-clip-preview',prompt='  Piano\nmelody  ')
+        self.assertEqual(catalog.quote_music(legacy).prompt_preview,legacy.prompt)
+        blank=OpenRouterMusicRequest.model_validate({'model':legacy.model,'prompt':' ','brief':{'style':' '}})
+        with self.assertRaises(OpenRouterError): catalog.quote_music(blank)
+        combined=OpenRouterMusicRequest.model_validate({'model':legacy.model,'prompt':'x'*4000,'brief':{'lyrics':'y'*4000}})
+        with self.assertRaises(OpenRouterError) as failure: catalog.quote_music(combined)
+        self.assertEqual(failure.exception.code,'input_too_large')
+        largest=OpenRouterMusicRequest.model_validate({'model':legacy.model,'prompt':'x'*4000,'brief':{
+            'style':'x'*300,'mood':'x'*200,'key':'x'*80,'instruments':'x'*500,'vocals':'x'*300,
+            'language':'x'*80,'lyrics':'x'*4000,'structure':'x'*1000,'desired_length':'x'*80,'bpm':300}})
+        with self.assertRaises(OpenRouterError) as failure: catalog.quote_music(largest)
+        self.assertEqual(failure.exception.code,'input_too_large')
+
+    async def test_music_settings_validate_strict_finite_bounds_and_legacy_defaults(self) -> None:
+        payload={'model':'google/lyria-3-clip-preview','prompt':'Piano'}
+        defaults=OpenRouterMusicRequest.model_validate(payload)
+        self.assertIsNone(defaults.brief); self.assertIsNone(defaults.temperature); self.assertIsNone(defaults.top_p)
+        self.assertEqual(OpenRouterMusicRequest.model_validate({**payload,'temperature':0,'top_p':0}).temperature,0)
+        self.assertEqual(OpenRouterMusicRequest.model_validate({**payload,'temperature':2,'top_p':1}).top_p,1)
+        limits={'style':300,'mood':200,'key':80,'instruments':500,'vocals':300,'language':80,'lyrics':4000,'structure':1000,'desired_length':80}
+        for field,limit in limits.items():
+            with self.subTest(field=field):
+                OpenRouterMusicRequest.model_validate({**payload,'brief':{field:'x'*limit}})
+                for value in ('x'*(limit+1),3,None):
+                    with self.assertRaises(ValidationError):
+                        OpenRouterMusicRequest.model_validate({**payload,'brief':{field:value}})
+        for value in (20,300): OpenRouterMusicRequest.model_validate({**payload,'brief':{'bpm':value}})
+        for value in (19,301,True,'120',120.0):
+            with self.subTest(bpm=value),self.assertRaises(ValidationError):
+                OpenRouterMusicRequest.model_validate({**payload,'brief':{'bpm':value}})
+        for field,maximum in (('temperature',2),('top_p',1)):
+            for value in (-0.1,maximum+0.1,True,'0.5',float('nan'),float('inf')):
+                with self.subTest(field=field,value=value),self.assertRaises(ValidationError):
+                    OpenRouterMusicRequest.model_validate({**payload,field:value})
+                with self.subTest(quote_field=field,value=value),self.assertRaises(ValidationError):
+                    OpenRouterQuoteRequest.model_validate({'kind':'music','model_id':payload['model'],'text':'Piano',field:value})
+
+    async def test_music_sampling_capabilities_are_advertised_only_for_music(self) -> None:
+        for fixture,kind in ((MUSIC,'music'),(AUDIO,'speech')):
+            row={**fixture['data'][0],'supported_parameters':['seed','temperature','top_p']}
+            model=catalog.normalize_audio({'data':[row]},kind)[0]
+            self.assertEqual(model.supports_temperature,kind=='music')
+            self.assertEqual(model.supports_top_p,kind=='music')
+        model=catalog.normalize_audio(MUSIC,'music')[0]
+        self.assertFalse(model.supports_temperature); self.assertFalse(model.supports_top_p)
+
+    async def test_music_rejects_unadvertised_sampling_and_nonmusic_sampling(self) -> None:
+        for field in ('temperature','top_p'):
+            body=OpenRouterMusicRequest.model_validate({'model':'google/lyria-3-clip-preview','prompt':'Piano',field:0})
+            with self.subTest(field=field):
+                with self.assertRaises(OpenRouterError) as failure: catalog.quote_music(body)
+                self.assertEqual(failure.exception.code,'music_parameters_unsupported')
+            for kind,model in (('speech','hexgrad/kokoro-82m'),('video','google/veo-3.1-fast')):
+                parameters={'kind':kind,'model_id':model,'text':'Piano',field:0}
+                if kind=='speech': parameters['voice']='af_heart'
+                else: parameters.update(duration_seconds=4,size='1280x720')
+                with self.subTest(kind=kind,field=field),self.assertRaises(OpenRouterError):
+                    catalog.quote(OpenRouterQuoteRequest.model_validate(parameters))
+
+    async def test_music_wire_payload_matches_preview_and_omits_auto_sampling(self) -> None:
+        model=catalog.normalize_audio({'data':[{**MUSIC['data'][0],'supported_parameters':['seed','temperature','top_p']}]},'music')[0]
+        catalog.publish([model])
+        wire=b'data: {"choices":[{"delta":{"audio":{"data":"YXVkaW8="}}}]}\n\ndata: [DONE]\n\n'
+        for overrides in ({},{'temperature':None,'top_p':None},{'temperature':0,'top_p':0,'seed':0},{'temperature':2,'top_p':1}):
+            with self.subTest(overrides=overrides):
+                body=OpenRouterMusicRequest.model_validate({'model':model.id,'prompt':'  Piano  ','brief':{'style':' soul '},**overrides})
+                quote=catalog.quote_music(body); receipt=ledger.prepare('wire:'+quote.id,quote)
+                expected={'model':model.id,'messages':[{'role':'user','content':'Piano\n\nStyle: soul'}],
+                    'stream':True,'modalities':['text','audio'],'audio':{'format':'mp3'},
+                    **{key:value for key,value in overrides.items() if value is not None}}
+                def serve(request: httpx.Request) -> httpx.Response:
+                    self.assertEqual(json.loads(request.content),expected)
+                    self.assertEqual(json.loads(request.content)['messages'][0]['content'],quote.prompt_preview)
+                    return httpx.Response(200,headers={'content-type':'text/event-stream'},content=wire)
+                result=await OpenRouterClient(transport=httpx.MockTransport(serve)).complete_music(receipt.id,body,quote.id)
+                self.assertEqual(result.data,b'audio')
+
+    async def test_music_changed_brief_or_sampling_rejects_quote_before_provider_post(self) -> None:
+        model=catalog.normalize_audio({'data':[{**MUSIC['data'][0],'supported_parameters':['seed','temperature','top_p']}]},'music')[0]
+        catalog.publish([model])
+        body=OpenRouterMusicRequest.model_validate({'model':model.id,'prompt':'Piano','brief':{'mood':'calm'},'temperature':0,'top_p':0,'seed':0})
+        quote=catalog.quote_music(body); receipt=ledger.prepare('mismatched-settings',quote)
+        for updates in ({'brief':{'mood':'bright'}},{'temperature':1},{'temperature':None},{'top_p':1},{'top_p':None},{'seed':1}):
+            changed=OpenRouterMusicRequest.model_validate({**body.model_dump(),**updates})
+            with self.subTest(updates=updates),patch.object(client_module.httpx,'AsyncClient') as provider:
+                with self.assertRaises(OpenRouterError) as failure:
+                    await OpenRouterClient().complete_music(receipt.id,changed,quote.id)
+                self.assertEqual(failure.exception.code,'quote_mismatch'); provider.assert_not_called()
+                self.assertEqual(ledger.get(receipt.id).state,'intent')
+
+    async def test_nonmusic_quotes_have_no_music_prompt_preview(self) -> None:
+        body=OpenRouterSpeechRequest(model='hexgrad/kokoro-82m',input='Hello',voice='af_heart')
+        self.assertIsNone(catalog.quote_speech(body).prompt_preview)
 
     async def test_truncated_stream_is_unknown(self) -> None:
         body=OpenRouterMusicRequest(model='google/lyria-3-clip-preview',prompt='Melody'); quote=catalog.quote_music(body); receipt=ledger.prepare('job',quote)
         client=OpenRouterClient(transport=httpx.MockTransport(lambda request:httpx.Response(200,headers={'content-type':'text/event-stream'},content=b'data: {"choices":[]}\n\n')))
         with self.assertRaises(OpenRouterError) as failure: await client.complete_music(receipt.id,body,quote.id)
         self.assertEqual(failure.exception.code,'submission_unknown'); self.assertEqual(ledger.get(receipt.id).state,'submission_unknown')
+
+    async def test_music_accepts_a_song_in_one_large_sse_event(self) -> None:
+        audio=b'RIFFtestWAVE'+b'\0'*(2*1024*1024)
+        wire=b'data: '+json.dumps({'id':'gen-song','choices':[{'delta':{'audio':{'data':base64.b64encode(audio).decode()}}}]}).encode()+b'\n\ndata: [DONE]\n\n'
+        calls: list[str]=[]
+        def serve(request: httpx.Request) -> httpx.Response:
+            calls.append(request.method)
+            return httpx.Response(200,headers={'content-type':'text/event-stream'},content=wire)
+        body=OpenRouterMusicRequest(model='google/lyria-3-clip-preview',prompt='Full song')
+        quote=catalog.quote_music(body); receipt=ledger.prepare('large-song',quote)
+        result=await OpenRouterClient(transport=httpx.MockTransport(serve)).complete_music(receipt.id,body,quote.id)
+        self.assertEqual(result.data,audio); self.assertEqual(calls,['POST'])
+        self.assertEqual(ledger.get(receipt.id).state,'completed')
+
+    async def test_music_decodes_base64_after_joining_unaligned_fragments(self) -> None:
+        audio=b'RIFFtestWAVEfixture'
+        encoded=base64.b64encode(audio).decode()
+        fragments=[encoded[:3],encoded[3:11],encoded[11:]]
+        wire=''.join('data: '+json.dumps({'choices':[{'delta':{'audio':{'data':part}}}]})+'\n\n' for part in fragments)+'data: [DONE]\n\n'
+        result=await OpenRouterClient()._music_stream(httpx.Response(200,content=wire.encode()))
+        self.assertEqual(result.data,audio)
+
+    async def test_music_keeps_audio_event_and_total_stream_bounded(self) -> None:
+        wire=b'data: '+json.dumps({'choices':[{'delta':{'audio':{'data':base64.b64encode(b'1234567').decode()}}}]}).encode()+b'\n\ndata: [DONE]\n\n'
+        for name,limit in (('_AUDIO_LIMIT',6),('_SSE_LIMIT',len(wire)-1),('_MUSIC_EVENT_LIMIT',20)):
+            with self.subTest(limit=name),patch.object(client_module,name,limit):
+                with self.assertRaises(OpenRouterError) as failure:
+                    await OpenRouterClient()._music_stream(httpx.Response(200,content=wire))
+                self.assertEqual(failure.exception.code,'provider_output_too_large')
+
+    async def test_music_rejects_decoded_overflow_and_invalid_joined_base64(self) -> None:
+        for encoded,expected in (('MTIzNDU2','provider_output_too_large'),('YQ=','provider_response_invalid'),('!!','provider_response_invalid')):
+            wire=b'data: '+json.dumps({'choices':[{'delta':{'audio':{'data':encoded}}}]}).encode()+b'\n\ndata: [DONE]\n\n'
+            with self.subTest(encoded=encoded),patch.object(client_module,'_AUDIO_LIMIT',5):
+                with self.assertRaises(OpenRouterError) as failure:
+                    await OpenRouterClient()._music_stream(httpx.Response(200,content=wire))
+                self.assertEqual(failure.exception.code,expected)
 
     async def test_video_id_durable_before_poll_and_unused_content_urls_not_followed(self) -> None:
         calls: list[str]=[]

@@ -123,6 +123,10 @@ export async function analyzeVideoProject(id: string, body: VideoRevisionRequest
   return projectPost(id, 'analyze', parseVideoRevisionRequest(body), signal)
 }
 
+export async function timeVideoLyrics(id: string, body: VideoRevisionRequest, signal?: AbortSignal): Promise<VideoProject> {
+  return projectPost(id, 'align-lyrics', parseVideoRevisionRequest(body), signal)
+}
+
 export async function duplicateVideoProject(id: string, body: VideoRevisionRequest, signal?: AbortSignal): Promise<VideoProject> {
   return projectPost(id, 'duplicate', parseVideoRevisionRequest(body), signal)
 }

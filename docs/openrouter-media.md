@@ -30,6 +30,15 @@ Refresh models and review a new estimate when either becomes stale.
 
 ## Use it
 
+- **Music → Beat Maker → Easy:** describe a beat, review a free estimate, approve
+  the shown prompt/kit transfer and estimated plan cost, then plan with GPT-4.1
+  Mini. The name and audio stay local. Live OpenAI endpoint capabilities and token
+  prices gate this workflow; unknown nonzero fees reject admission. The estimate
+  reserves the full output budget and conservatively counts UTF-8 input/schema
+  bytes as tokens. It remains an estimate, not a provider billing cap.
+  Saved plans contain actual notes validated against the exact installed kit.
+  Saving variations, rendering and Advanced editing use the local beat tools,
+  with no additional planning request. See [beat workflow](music-workflows.md).
 - **Music → Cloud music:** select Lyria, describe the song, review the estimate,
   approve the transfer, and generate. Results become normal library tracks,
   usable by the editor and video workflow. This integration is experimental;
@@ -66,12 +75,47 @@ built-in user authentication.
 
 ## Recovery and charges
 
+Beat plans retain the provider's text and completion metadata before receipt
+finalization or score validation. A valid retained score can be recovered locally
+even if receipt finalization fails; incomplete or invalid scores are never
+silently replaced with a preset. Planning survives browser navigation/reload.
+Shutdown drains the request; a server interruption without a retained response
+does not authorize resubmission. Local batch publication is atomic and idempotent
+per plan, so a lost publish response cannot create duplicate beats.
+
+Cloud Music keeps the original free-text description and also accepts an optional
+musical brief: style, mood, BPM, key, instruments, vocals, language, lyrics,
+structure and desired length. These become prompt instructions, not exact musical
+controls. You can fill only the brief or continue pasting a complete description.
+The combined prompt must fit this app’s model text limit. Review the exact
+provider prompt in the estimate card before approving a paid generation.
+
+Advanced sampling settings expose advertised temperature, Top-P and seed
+controls. Empty fields mean Auto and are omitted from the provider request;
+explicit zero is retained. Reset to Auto clears sampling overrides without
+clearing musical direction. Audible effects of temperature/Top-P have not been
+measured, and seed reuse does not guarantee identical audio. Editing any sent
+setting invalidates the previous estimate and approval. Saved jobs/tracks retain
+the complete request, effective prompt and explicit lyrics.
+
 The backend writes submission intent before a paid POST and records a returned
 remote ID before polling. A quote cannot create multiple paid requests. Timeouts,
 malformed paid responses and interrupted streams can mean the provider already
 accepted a request; these become **submission outcome unknown** and are never
 submitted again automatically. Check OpenRouter activity before deliberately
 requesting another generation. A new approved redo is a new paid request.
+
+Music streams accept a whole song in one SSE event and join base64 fragments
+before decoding. Audio payloads are capped at 64 MiB, with separate bounds for
+events and the total stream. Refreshing music history reads saved local state; it cannot recover audio
+from a stream that was interrupted before the app saved it. Estimate failures
+are shown separately from potentially billed submission failures.
+
+Music requests prefer MP3. The app validates the actual returned WAV or MP3,
+keeps its original bytes and uses the matching extension. Downloads are retained
+before validation; a local failure offers a save retry without another provider
+request. Interrupted publication can adopt the retained download after restart.
+Completed provider requests show the reported charge even if local saving fails.
 
 Video with a known remote ID can resume GET-only tracking/download. Stopping
 tracking does not establish remote cancellation, stop billing or promise a
@@ -129,6 +173,8 @@ These checks do not certify live model quality, current provider availability,
 billed behavior, native credential stores or clean installations on every OS.
 
 Provider documentation: [speech](https://openrouter.ai/docs/guides/overview/multimodal/tts),
+[structured planning output](https://openrouter.ai/docs/guides/features/structured-outputs),
+[planner capabilities and pricing](https://openrouter.ai/api/v1/models/openai/gpt-4.1-mini/endpoints),
 [video](https://openrouter.ai/docs/guides/overview/multimodal/video-generation),
 [audio](https://openrouter.ai/docs/guides/overview/multimodal/audio),
 [privacy](https://openrouter.ai/privacy/),

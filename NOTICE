@@ -38,6 +38,16 @@ The AGPL transition is dated 2026-10-08. OpenFabric Studio versions through
 commit e72d55f were offered under MIT; that grant remains available for those
 versions. This transition does not withdraw rights already granted under MIT.
 
+Third-party code
+----------------
+Lyric alignment in backend/app/video_lyric_align.py adapts the Levenshtein
+similarity and improving-span check from MoneyPrinterTurbo app/services/subtitle.py:
+https://github.com/harry0703/MoneyPrinterTurbo/blob/ab6004e5858998b2ce99ac46c0f16675eea9ab6f/app/services/subtitle.py
+MIT License — Copyright (c) 2024 Harry. The exact upstream copyright and full
+permission terms are preserved in backend/app/COPYING.MoneyPrinterTurbo.
+OpenFabric's adaptation adds typed timing data, bounded lyric matching and
+review reports; the adapted portions retain their MIT terms.
+
 Third-party engines and models
 ------------------------------
 Bundled or downloaded engines, patches under external/patches/, Seed-VC

@@ -34,10 +34,14 @@ _JSON_LIMIT = 4*1024*1024
 _IMAGE_LIMIT = 32*1024*1024
 _IMAGE_JSON_LIMIT = 44*1024*1024
 _AUDIO_LIMIT = 64*1024*1024
+_AUDIO_BASE64_LIMIT = 4*((_AUDIO_LIMIT+2)//3)
+# Music providers may deliver the entire song in a single SSE event.
+_MUSIC_EVENT_LIMIT = _AUDIO_BASE64_LIMIT+65536
 _VIDEO_LIMIT = 512*1024*1024
 _SSE_LIMIT = 192*1024*1024
 _REJECTION_LIMIT = 16*1024
 _REJECTION_TIMEOUT = 5.0
+_BEAT_PLAN_TEXT_LIMIT = 256*1024
 _READ_TRANSIENT_HTTP = frozenset({408, 429, 500, 502, 503, 504})
 _LOG = logging.getLogger(__name__)
 _ACTIVE: set[asyncio.Task[object]] = set()
@@ -52,6 +56,13 @@ class AudioResult:
     generation_id: str | None = None
     actual_cost_usd: float | None = None
     transcript: str = ''
+
+@dataclass(frozen=True)
+class BeatPlanResult:
+    text: str
+    generation_id: str | None = None
+    actual_cost_usd: float | None = None
+    finish_reason: Literal['stop','length','content_filter'] = 'stop'
 
 @dataclass(frozen=True)
 class VideoDownload:
@@ -70,6 +81,20 @@ class _Wire(BaseModel):
 class _Usage(_Wire):
     model_config=ConfigDict(extra='ignore',strict=True,allow_inf_nan=False)
     cost: Usd | None = None
+class _BeatPlanMessage(_Wire):
+    model_config=ConfigDict(extra='ignore',strict=True,allow_inf_nan=False)
+    content: str | None = Field(max_length=_BEAT_PLAN_TEXT_LIMIT)
+    refusal: str | None = Field(default=None,max_length=16000)
+class _BeatPlanChoice(_Wire):
+    model_config=ConfigDict(extra='ignore',strict=True,allow_inf_nan=False)
+    index: Literal[0] = 0
+    message: _BeatPlanMessage
+    finish_reason: Literal['stop','length','content_filter']
+class _BeatPlanResponse(_Wire):
+    model_config=ConfigDict(extra='ignore',strict=True,allow_inf_nan=False)
+    id: str | None = Field(default=None,min_length=1,max_length=160,pattern=r'^[A-Za-z0-9_-]+$')
+    choices: list[_BeatPlanChoice] = Field(min_length=1,max_length=1)
+    usage: _Usage | None = None
 class _Remote(_Wire):
     id: str = Field(pattern=r'^[A-Za-z0-9_-]{1,160}$')
     status: Literal['pending','queued','in_progress','processing','completed','failed','cancelled','expired']
@@ -96,7 +121,7 @@ class _RejectionDetails(_Wire):
 class _RejectionBody(_Wire):
     error: _RejectionDetails | None = None
 class _AudioDelta(_Wire):
-    data: str = Field(default='',max_length=2*1024*1024)
+    data: str = Field(default='',max_length=_AUDIO_BASE64_LIMIT)
     transcript: str = Field(default='',max_length=16000)
 class _Delta(_Wire):
     audio: _AudioDelta | None = None
@@ -283,7 +308,13 @@ class OpenRouterClient:
             for model in speech:
                 endpoints=await self._json_request('GET',f'/models/{model.id}/endpoints',authenticated=False)
                 reviewed.append(catalog.apply_endpoints(model,endpoints))
-            return catalog.publish([*video,*reviewed,*music,*images])
+            plans: list[OpenRouterModel]=[]
+            try:
+                plans.append(catalog.normalize_beat_plan(await self._json_request('GET',f'/models/{catalog.BEAT_PLAN_MODEL}/endpoints',authenticated=False)))
+            except (OpenRouterError,ValueError,KeyError):
+                # Optional planning must not disable existing media capabilities.
+                pass
+            return catalog.publish([*video,*reviewed,*music,*images,*plans])
         except (ValidationError,ValueError,KeyError) as error: raise OpenRouterError('catalog_invalid') from error
 
     def _begin(self, receipt_id: str, quote_id: str, body: OpenRouterQuoteRequest, before_submit: Callable[[], None] | None = None) -> None:
@@ -314,6 +345,27 @@ class OpenRouterClient:
         try: ledger.update(receipt_id,state='failed' if certain else 'submission_unknown',error_code=code,provider_http_status=provider_status)
         except OpenRouterError: pass
         return OpenRouterError(code,409 if certain else 503,provider_http_status=provider_status)
+
+    async def complete_beat_plan(self, receipt_id: str, parameters: OpenRouterQuoteRequest, quote_id: str, *, on_result: Callable[[BeatPlanResult], None] | None = None) -> BeatPlanResult:
+        if parameters.kind!='beat_plan': raise OpenRouterError('beat_plan_parameters_unsupported',422)
+        self._begin(receipt_id,quote_id,parameters)
+        payload: JsonObject={'model':catalog.BEAT_PLAN_MODEL,'messages':[{'role':'user','content':parameters.text}],
+            'seed':parameters.seed,'max_tokens':catalog.BEAT_PLAN_MAX_TOKENS,'stream':False,
+            'response_format':{'type':'json_schema','json_schema':{'name':'beat_score','strict':True,'schema':catalog.BEAT_PLAN_SCHEMA}},
+            'provider':{'only':['openai'],'allow_fallbacks':False,'require_parameters':True}}
+        try:
+            wire=_BeatPlanResponse.model_validate(await self._json_request('POST','/chat/completions',payload=payload,limit=2*1024*1024,receipt_id=receipt_id))
+            choice=wire.choices[0]
+            cost=wire.usage.cost if wire.usage is not None else None
+            result=BeatPlanResult(text=choice.message.content or '',generation_id=wire.id,actual_cost_usd=cost,
+                finish_reason='content_filter' if choice.message.refusal is not None else choice.finish_reason)
+            if on_result is not None: on_result(result)
+            ledger.update(receipt_id,state='completed',remote_id=wire.id,actual_cost_usd=cost)
+            return result
+        except asyncio.CancelledError as error:
+            self._failed(receipt_id,error)
+            raise
+        except (OpenRouterError,OSError,ValueError) as error: raise self._failed(receipt_id,error) from error
 
     async def submit_video(self, receipt_id: str, body: OpenRouterVideoRequest, quote_id: str) -> OpenRouterVideoJob:
         self._begin(receipt_id,quote_id,catalog.video_parameters(body))
@@ -437,10 +489,13 @@ class OpenRouterClient:
         except (httpx.HTTPError,TimeoutError,OpenRouterError,ValueError) as error: raise self._failed(receipt_id,error) from error
 
     async def complete_music(self, receipt_id: str, body: OpenRouterMusicRequest, quote_id: str) -> AudioResult:
-        self._begin(receipt_id,quote_id,catalog.music_parameters(body))
-        payload: JsonObject={'model':body.model,'messages':[{'role':'user','content':body.prompt}],
-            'stream':True,'modalities':['text','audio'],'audio':{'format':'wav'}}
+        parameters=catalog.music_parameters(body)
+        self._begin(receipt_id,quote_id,parameters)
+        payload: JsonObject={'model':body.model,'messages':[{'role':'user','content':parameters.text}],
+            'stream':True,'modalities':['text','audio'],'audio':{'format':'mp3'}}
         if body.seed is not None: payload['seed']=body.seed
+        if body.temperature is not None: payload['temperature']=body.temperature
+        if body.top_p is not None: payload['top_p']=body.top_p
         try:
             async with asyncio.timeout(600), self._session(authenticated=True) as client, client.stream('POST',_BASE+'/chat/completions',json=payload) as response:
                 ledger.record_http_status(receipt_id,response.status_code)
@@ -456,14 +511,18 @@ class OpenRouterClient:
         except (httpx.HTTPError,TimeoutError,OpenRouterError,ValueError) as error: raise self._failed(receipt_id,error) from error
 
     async def _music_stream(self, response: httpx.Response) -> AudioResult:
-        buffer=b''; data=bytearray(); transcript=''; generation: str | None=None; cost: float | None=None; done=False; received=0
+        buffer=bytearray(); search_from=0; fragments: list[str]=[]; encoded_size=0
+        transcript=''; generation: str | None=None; cost: float | None=None; done=False; received=0
         async for incoming in response.aiter_bytes(65536):
             received+=len(incoming)
             if received>_SSE_LIMIT: raise OpenRouterError('provider_output_too_large')
-            buffer+=incoming
-            while b'\n' in buffer:
-                line,buffer=buffer.split(b'\n',1); line=line.rstrip(b'\r')
-                if len(line)>2*1024*1024: raise OpenRouterError('provider_output_too_large')
+            buffer.extend(incoming)
+            while True:
+                newline=buffer.find(b'\n',search_from)
+                if newline<0:
+                    search_from=len(buffer); break
+                if newline>_MUSIC_EVENT_LIMIT: raise OpenRouterError('provider_output_too_large')
+                line=buffer[:newline].rstrip(b'\r'); del buffer[:newline+1]; search_from=0
                 if not line.startswith(b'data:'): continue
                 content=line[5:].strip()
                 if content==b'[DONE]': done=True; continue
@@ -479,13 +538,18 @@ class OpenRouterClient:
                     if choice.index!=0: raise OpenRouterError('provider_response_invalid')
                     audio=choice.delta.audio
                     if audio is None: continue
-                    try: decoded=base64.b64decode(audio.data,validate=True)
-                    except binascii.Error as error: raise OpenRouterError('provider_response_invalid') from error
-                    if len(data)+len(decoded)>_AUDIO_LIMIT or len(transcript)+len(audio.transcript)>16000: raise OpenRouterError('provider_output_too_large')
-                    data.extend(decoded); transcript+=audio.transcript
-            if len(buffer)>2*1024*1024: raise OpenRouterError('provider_output_too_large')
-        if buffer.strip() or not done or not data: raise OpenRouterError('provider_response_invalid')
-        return AudioResult(data=bytes(data),format='wav',generation_id=generation,actual_cost_usd=cost,transcript=transcript)
+                    encoded_size+=len(audio.data)
+                    if encoded_size>4*((_AUDIO_LIMIT+2)//3) or len(transcript)+len(audio.transcript)>16000: raise OpenRouterError('provider_output_too_large')
+                    if audio.data: fragments.append(audio.data)
+                    transcript+=audio.transcript
+            if len(buffer)>_MUSIC_EVENT_LIMIT: raise OpenRouterError('provider_output_too_large')
+        if buffer.strip() or not done or not fragments: raise OpenRouterError('provider_response_invalid')
+        # SSE fragments can split a base64 quartet; decode only the joined value.
+        try: data=base64.b64decode(''.join(fragments),validate=True)
+        except ValueError as error: raise OpenRouterError('provider_response_invalid') from error
+        if len(data)>_AUDIO_LIMIT: raise OpenRouterError('provider_output_too_large')
+        if not data: raise OpenRouterError('provider_response_invalid')
+        return AudioResult(data=data,format='mp3',generation_id=generation,actual_cost_usd=cost,transcript=transcript)
 
 
 def work_busy() -> bool:

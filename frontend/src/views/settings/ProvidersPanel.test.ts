@@ -7,6 +7,7 @@ import * as api from '../../api/openrouter'
 import * as hostApi from '../../api/clipHost'
 import ProvidersPanel from './ProvidersPanel.vue'
 import type { OpenRouterStatus } from '../../api/generated'
+import { parseOpenRouterCatalog } from '../../api/generated'
 vi.mock('../../api/openrouter', () => ({ getProviderStatus: vi.fn(), saveProviderSettings: vi.fn(), saveProviderKey: vi.fn(), removeProviderKey: vi.fn(), checkProviderConnection: vi.fn(), refreshProviderCatalog: vi.fn(), getProviderReceipts: vi.fn() }))
 vi.mock('../../api/clipHost', () => ({ getClipHostStatus: vi.fn(), saveClipHostSettings: vi.fn(), checkClipHostConnection: vi.fn(), cleanupClipHostAssets: vi.fn() }))
 let app: App | undefined
@@ -27,4 +28,19 @@ it('includes temporary clip sharing beneath OpenRouter without another AI provid
   expect(el.querySelector('[data-clip-host]')).not.toBeNull()
   expect(el.textContent).toContain('Temporary clip sharing')
   expect(el.querySelector('select')).toBeNull()
+})
+it('labels beat planning and its token prices in the shared provider catalog', async () => {
+  vi.mocked(api.getProviderStatus).mockResolvedValue({ ...status, enabled: true, credential_configured: true })
+  vi.mocked(api.refreshProviderCatalog).mockResolvedValue(parseOpenRouterCatalog({
+    models: [{ id: 'openai/gpt-4.1-mini', name: 'GPT-4.1 Mini', kind: 'beat_plan', fingerprint: 'a'.repeat(64),
+      prices: [{ unit: 'input_token', rate_usd: 0.0000004, source: 'live_catalog' },
+        { unit: 'output_token', rate_usd: 0.0000016, source: 'live_catalog' }] }],
+    fingerprint: 'b'.repeat(64), fetched_at: '2026-11-03', expires_at: 9999999999,
+  }))
+  const el = await mount()
+  button(el, 'Refresh available models (free)').click(); await settle()
+  expect(el.textContent).toContain('Beat planning')
+  expect(el.textContent).toContain('input token')
+  expect(el.textContent).toContain('output token')
+  expect(el.textContent).not.toContain('cloudProviders.units.')
 })

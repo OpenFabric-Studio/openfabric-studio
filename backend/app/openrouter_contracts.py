@@ -4,7 +4,7 @@ from __future__ import annotations
 from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
 
-MediaKind = Literal['video', 'speech', 'music', 'image']
+MediaKind = Literal['video', 'speech', 'music', 'image', 'beat_plan']
 ProviderId = Annotated[str, Field(pattern=r'^[a-z0-9][a-z0-9._-]{0,79}/[a-z0-9][a-z0-9._:-]{0,119}$')]
 Digest = Annotated[str, Field(pattern=r'^[0-9a-f]{64}$')]
 Identifier = Annotated[str, Field(pattern=r'^[0-9a-f]{32}$')]
@@ -35,7 +35,7 @@ class OpenRouterConnection(ProviderContract):
     checked_at: str
 
 class OpenRouterPrice(ProviderContract):
-    unit: Literal['second','character','utf8_byte','request']
+    unit: Literal['second','character','utf8_byte','request','input_token','output_token']
     rate_usd: Usd
     source: Literal['live_catalog','published_model_page']
     resolution: str | None = Field(default=None, max_length=20)
@@ -55,6 +55,8 @@ class OpenRouterModel(ProviderContract):
     supported_frame_images: list[Literal['first_frame','last_frame']] = Field(default_factory=list,max_length=2)
     supports_generate_audio: bool = False
     supports_seed: bool = False
+    supports_temperature: bool = False
+    supports_top_p: bool = False
     supports_image_editing: bool = False
     supports_video_editing: bool = False
     supports_voice_cloning: bool = False
@@ -79,7 +81,9 @@ class OpenRouterQuoteRequest(ProviderContract):
     aspect_ratio: str | None = Field(default=None,max_length=10)
     generate_audio: StrictBool = False
     voice: str | None = Field(default=None,max_length=160)
-    seed: int | None = Field(default=None,ge=0,le=2147483647)
+    seed: int | None = Field(default=None,ge=0,le=2147483647,strict=True)
+    temperature: float | None = Field(default=None,ge=0,le=2,strict=True,allow_inf_nan=False)
+    top_p: float | None = Field(default=None,ge=0,le=1,strict=True,allow_inf_nan=False)
     reference_bytes: int = Field(default=0,ge=0,le=15*1024*1024)
     reference_sha256: Digest | None = None
     reference_transcript: str | None = Field(default=None,max_length=10000,repr=False)
@@ -105,6 +109,7 @@ class OpenRouterQuote(ProviderContract):
     ceiling_is_estimate: Literal[True] = True
     transfers: list[Literal['prompt','text','reference_image','reference_audio','source_frame','reference_video']] = Field(max_length=4)
     warnings: list[str] = Field(default_factory=list,max_length=10)
+    prompt_preview: str | None = Field(default=None,max_length=10000,repr=False)
 
 class OpenRouterVideoRequest(ProviderContract):
     model: ProviderId
@@ -148,10 +153,25 @@ class OpenRouterSpeechRequest(ProviderContract):
     reference_audio: str | None = Field(default=None,max_length=21*1024*1024,repr=False)
     reference_transcript: str | None = Field(default=None,max_length=10000,repr=False)
 
+class OpenRouterMusicBrief(ProviderContract):
+    style: str = Field(default='',max_length=300)
+    mood: str = Field(default='',max_length=200)
+    bpm: int | None = Field(default=None,ge=20,le=300,strict=True)
+    key: str = Field(default='',max_length=80)
+    instruments: str = Field(default='',max_length=500)
+    vocals: str = Field(default='',max_length=300)
+    language: str = Field(default='',max_length=80)
+    lyrics: str = Field(default='',max_length=4000,repr=False)
+    structure: str = Field(default='',max_length=1000)
+    desired_length: str = Field(default='',max_length=80)
+
 class OpenRouterMusicRequest(ProviderContract):
     model: ProviderId
-    prompt: str = Field(min_length=1,max_length=4000,repr=False)
+    prompt: str = Field(default='',max_length=4000,repr=False)
     seed: int | None = Field(default=None,ge=0,le=2147483647)
+    brief: OpenRouterMusicBrief | None = Field(default=None,repr=False)
+    temperature: float | None = Field(default=None,ge=0,le=2,strict=True,allow_inf_nan=False)
+    top_p: float | None = Field(default=None,ge=0,le=1,strict=True,allow_inf_nan=False)
 
 class OpenRouterReceipt(ProviderContract):
     id: Identifier

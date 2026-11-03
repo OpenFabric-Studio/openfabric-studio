@@ -1001,6 +1001,48 @@ export type BeatPresetTuning = {
   "review_status"?: "unreviewed"
 }
 
+export type BeatPromptJob = {
+  "id": string
+  "status": "queued" | "planning" | "ready" | "failed" | "submission_unknown" | "interrupted"
+  "created_at": string
+  "updated_at": string
+  "request": BeatPromptRequest
+  "receipt_id": string
+  "receipt"?: (OpenRouterReceipt | null)
+  "summary"?: string
+  "warnings"?: Array<string>
+  "document"?: (BeatDocument | null)
+  "error_code"?: string
+  "created_documents"?: Array<BeatDocumentSummary>
+}
+
+export type BeatPromptJobs = {
+  "jobs": Array<BeatPromptJob>
+  "history_incomplete"?: boolean
+}
+
+export type BeatPromptPublishRequest = {
+  "count"?: number
+}
+
+export type BeatPromptRequest = {
+  "prompt": string
+  "title"?: string
+  "kit_id"?: string
+  "kit_manifest_sha256": string
+  "seed"?: number
+}
+
+export type BeatPromptSubmitRequest = {
+  "prompt": string
+  "title"?: string
+  "kit_id"?: string
+  "kit_manifest_sha256": string
+  "seed"?: number
+  "quote_id": string
+  "transfers_confirmed": boolean
+}
+
 export type BeatRemoval = {
   "beat_id": string
   "removed"?: true
@@ -1531,6 +1573,7 @@ export type CloudMusicJob = {
   "receipt"?: (OpenRouterReceipt | null)
   "track"?: (SavedTrack | null)
   "output_sha256"?: (string | null)
+  "audio_format"?: ("wav" | "mp3" | null)
   "can_retry_save"?: boolean
   "error_code"?: string
 }
@@ -1542,8 +1585,11 @@ export type CloudMusicJobs = {
 
 export type CloudMusicSubmitRequest = {
   "model": string
-  "prompt": string
+  "prompt"?: string
   "seed"?: (number | null)
+  "brief"?: (OpenRouterMusicBrief | null)
+  "temperature"?: (number | null)
+  "top_p"?: (number | null)
   "title"?: string
   "quote_id": string
   "transfers_confirmed": boolean
@@ -2578,6 +2624,19 @@ export type LoudnessSettings = {
   "profile"?: "off" | "music" | "spoken_word" | "ebu" | "custom"
   "integrated_lufs"?: number
   "true_peak_dbtp"?: number
+}
+
+export type LyricTimingLine = {
+  "text": string
+  "matched": boolean
+  "similarity": number
+  "start_sec"?: (number | null)
+  "end_sec"?: (number | null)
+}
+
+export type LyricTimingReport = {
+  "source": "vocal" | "mix"
+  "lines"?: Array<LyricTimingLine>
 }
 
 export type MashupAnalysisRef = {
@@ -3766,7 +3825,7 @@ export type OpenRouterKeyRequest = {
 export type OpenRouterModel = {
   "id": string
   "name": string
-  "kind": "video" | "speech" | "music" | "image"
+  "kind": "video" | "speech" | "music" | "image" | "beat_plan"
   "fingerprint": string
   "prices": Array<OpenRouterPrice>
   "supported_durations"?: Array<number>
@@ -3776,6 +3835,8 @@ export type OpenRouterModel = {
   "supported_frame_images"?: Array<"first_frame" | "last_frame">
   "supports_generate_audio"?: boolean
   "supports_seed"?: boolean
+  "supports_temperature"?: boolean
+  "supports_top_p"?: boolean
   "supports_image_editing"?: boolean
   "supports_video_editing"?: boolean
   "supports_voice_cloning"?: boolean
@@ -3784,14 +3845,30 @@ export type OpenRouterModel = {
   "warnings"?: Array<string>
 }
 
+export type OpenRouterMusicBrief = {
+  "style"?: string
+  "mood"?: string
+  "bpm"?: (number | null)
+  "key"?: string
+  "instruments"?: string
+  "vocals"?: string
+  "language"?: string
+  "lyrics"?: string
+  "structure"?: string
+  "desired_length"?: string
+}
+
 export type OpenRouterMusicRequest = {
   "model": string
-  "prompt": string
+  "prompt"?: string
   "seed"?: (number | null)
+  "brief"?: (OpenRouterMusicBrief | null)
+  "temperature"?: (number | null)
+  "top_p"?: (number | null)
 }
 
 export type OpenRouterPrice = {
-  "unit": "second" | "character" | "utf8_byte" | "request"
+  "unit": "second" | "character" | "utf8_byte" | "request" | "input_token" | "output_token"
   "rate_usd": number
   "source": "live_catalog" | "published_model_page"
   "resolution"?: (string | null)
@@ -3801,7 +3878,7 @@ export type OpenRouterPrice = {
 
 export type OpenRouterQuote = {
   "id": string
-  "kind": "video" | "speech" | "music" | "image"
+  "kind": "video" | "speech" | "music" | "image" | "beat_plan"
   "model_id": string
   "model_fingerprint": string
   "request_fingerprint": string
@@ -3810,10 +3887,11 @@ export type OpenRouterQuote = {
   "ceiling_is_estimate"?: true
   "transfers": Array<"prompt" | "text" | "reference_image" | "reference_audio" | "source_frame" | "reference_video">
   "warnings"?: Array<string>
+  "prompt_preview"?: (string | null)
 }
 
 export type OpenRouterQuoteRequest = {
-  "kind": "video" | "speech" | "music" | "image"
+  "kind": "video" | "speech" | "music" | "image" | "beat_plan"
   "workflow"?: "generate" | "image_edit" | "video_edit"
   "model_id": string
   "text"?: string
@@ -3824,6 +3902,8 @@ export type OpenRouterQuoteRequest = {
   "generate_audio"?: boolean
   "voice"?: (string | null)
   "seed"?: (number | null)
+  "temperature"?: (number | null)
+  "top_p"?: (number | null)
   "reference_bytes"?: number
   "reference_sha256"?: (string | null)
   "reference_transcript"?: (string | null)
@@ -3834,7 +3914,7 @@ export type OpenRouterQuoteRequest = {
 export type OpenRouterReceipt = {
   "id": string
   "owner_id": string
-  "kind": "video" | "speech" | "music" | "image"
+  "kind": "video" | "speech" | "music" | "image" | "beat_plan"
   "model_id": string
   "model_fingerprint": string
   "request_fingerprint": string
@@ -6322,6 +6402,7 @@ export type VideoProject = {
   "overlays"?: Array<VideoOverlay>
   "markers"?: Array<VideoMarker>
   "analysis"?: (VideoSongAnalysis | null)
+  "lyric_timing"?: (LyricTimingReport | null)
   "job"?: (VideoProjectJob | null)
   "file_url"?: string
   "poster_url"?: string
@@ -11171,6 +11252,77 @@ const schemas = {
     },
     "type": "object"
   },
+  "LyricTimingLine": {
+    "additionalProperties": false,
+    "properties": {
+      "text": {
+        "maxLength": 500,
+        "minLength": 1,
+        "type": "string"
+      },
+      "matched": {
+        "type": "boolean"
+      },
+      "similarity": {
+        "maximum": 1,
+        "minimum": 0,
+        "type": "number"
+      },
+      "start_sec": {
+        "anyOf": [
+          {
+            "maximum": 21600,
+            "minimum": 0,
+            "type": "number"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "end_sec": {
+        "anyOf": [
+          {
+            "exclusiveMinimum": 0,
+            "maximum": 21600,
+            "type": "number"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      }
+    },
+    "required": [
+      "text",
+      "matched",
+      "similarity"
+    ],
+    "type": "object"
+  },
+  "LyricTimingReport": {
+    "additionalProperties": false,
+    "properties": {
+      "source": {
+        "enum": [
+          "vocal",
+          "mix"
+        ],
+        "type": "string"
+      },
+      "lines": {
+        "items": {
+          "$ref": "#/$defs/LyricTimingLine"
+        },
+        "maxItems": 400,
+        "type": "array"
+      }
+    },
+    "required": [
+      "source"
+    ],
+    "type": "object"
+  },
   "OpenRouterReceipt": {
     "additionalProperties": false,
     "properties": {
@@ -11187,7 +11339,8 @@ const schemas = {
           "video",
           "speech",
           "music",
-          "image"
+          "image",
+          "beat_plan"
         ],
         "type": "string"
       },
@@ -12366,6 +12519,16 @@ const schemas = {
           }
         ]
       },
+      "lyric_timing": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/LyricTimingReport"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
       "job": {
         "anyOf": [
           {
@@ -12887,7 +13050,8 @@ const schemas = {
           "video",
           "speech",
           "music",
-          "image"
+          "image",
+          "beat_plan"
         ],
         "type": "string"
       },
@@ -12937,6 +13101,17 @@ const schemas = {
         },
         "maxItems": 10,
         "type": "array"
+      },
+      "prompt_preview": {
+        "anyOf": [
+          {
+            "maxLength": 10000,
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ]
       }
     },
     "required": [
@@ -23293,7 +23468,8 @@ const schemas = {
           "video",
           "speech",
           "music",
-          "image"
+          "image",
+          "beat_plan"
         ],
         "type": "string"
       },
@@ -23354,6 +23530,12 @@ const schemas = {
       "supports_seed": {
         "type": "boolean"
       },
+      "supports_temperature": {
+        "type": "boolean"
+      },
+      "supports_top_p": {
+        "type": "boolean"
+      },
       "supports_image_editing": {
         "type": "boolean"
       },
@@ -23400,7 +23582,9 @@ const schemas = {
           "second",
           "character",
           "utf8_byte",
-          "request"
+          "request",
+          "input_token",
+          "output_token"
         ],
         "type": "string"
       },
@@ -23487,7 +23671,8 @@ const schemas = {
           "video",
           "speech",
           "music",
-          "image"
+          "image",
+          "beat_plan"
         ],
         "type": "string"
       },
@@ -23579,6 +23764,30 @@ const schemas = {
           }
         ]
       },
+      "temperature": {
+        "anyOf": [
+          {
+            "maximum": 2,
+            "minimum": 0,
+            "type": "number"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "top_p": {
+        "anyOf": [
+          {
+            "maximum": 1,
+            "minimum": 0,
+            "type": "number"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
       "reference_bytes": {
         "maximum": 15728640,
         "minimum": 0,
@@ -23648,6 +23857,60 @@ const schemas = {
     ],
     "type": "object"
   },
+  "OpenRouterMusicBrief": {
+    "additionalProperties": false,
+    "properties": {
+      "style": {
+        "maxLength": 300,
+        "type": "string"
+      },
+      "mood": {
+        "maxLength": 200,
+        "type": "string"
+      },
+      "bpm": {
+        "anyOf": [
+          {
+            "maximum": 300,
+            "minimum": 20,
+            "type": "integer"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "key": {
+        "maxLength": 80,
+        "type": "string"
+      },
+      "instruments": {
+        "maxLength": 500,
+        "type": "string"
+      },
+      "vocals": {
+        "maxLength": 300,
+        "type": "string"
+      },
+      "language": {
+        "maxLength": 80,
+        "type": "string"
+      },
+      "lyrics": {
+        "maxLength": 4000,
+        "type": "string"
+      },
+      "structure": {
+        "maxLength": 1000,
+        "type": "string"
+      },
+      "desired_length": {
+        "maxLength": 80,
+        "type": "string"
+      }
+    },
+    "type": "object"
+  },
   "OpenRouterMusicRequest": {
     "additionalProperties": false,
     "properties": {
@@ -23657,7 +23920,6 @@ const schemas = {
       },
       "prompt": {
         "maxLength": 4000,
-        "minLength": 1,
         "type": "string"
       },
       "seed": {
@@ -23671,11 +23933,44 @@ const schemas = {
             "type": "null"
           }
         ]
+      },
+      "brief": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/OpenRouterMusicBrief"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "temperature": {
+        "anyOf": [
+          {
+            "maximum": 2,
+            "minimum": 0,
+            "type": "number"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "top_p": {
+        "anyOf": [
+          {
+            "maximum": 1,
+            "minimum": 0,
+            "type": "number"
+          },
+          {
+            "type": "null"
+          }
+        ]
       }
     },
     "required": [
-      "model",
-      "prompt"
+      "model"
     ],
     "type": "object"
   },
@@ -23688,7 +23983,6 @@ const schemas = {
       },
       "prompt": {
         "maxLength": 4000,
-        "minLength": 1,
         "type": "string"
       },
       "seed": {
@@ -23697,6 +23991,40 @@ const schemas = {
             "maximum": 2147483647,
             "minimum": 0,
             "type": "integer"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "brief": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/OpenRouterMusicBrief"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "temperature": {
+        "anyOf": [
+          {
+            "maximum": 2,
+            "minimum": 0,
+            "type": "number"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "top_p": {
+        "anyOf": [
+          {
+            "maximum": 1,
+            "minimum": 0,
+            "type": "number"
           },
           {
             "type": "null"
@@ -23717,7 +24045,6 @@ const schemas = {
     },
     "required": [
       "model",
-      "prompt",
       "quote_id",
       "transfers_confirmed"
     ],
@@ -23780,6 +24107,20 @@ const schemas = {
         "anyOf": [
           {
             "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "audio_format": {
+        "anyOf": [
+          {
+            "enum": [
+              "wav",
+              "mp3"
+            ],
             "type": "string"
           },
           {
@@ -28199,6 +28540,207 @@ const schemas = {
       "can_start",
       "frames",
       "duration_sec"
+    ],
+    "type": "object"
+  },
+  "BeatPromptRequest": {
+    "additionalProperties": false,
+    "properties": {
+      "prompt": {
+        "maxLength": 2000,
+        "minLength": 1,
+        "pattern": "\\S",
+        "type": "string"
+      },
+      "title": {
+        "maxLength": 120,
+        "minLength": 1,
+        "pattern": "\\S",
+        "type": "string"
+      },
+      "kit_id": {
+        "maxLength": 80,
+        "minLength": 1,
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]*$",
+        "type": "string"
+      },
+      "kit_manifest_sha256": {
+        "maxLength": 64,
+        "minLength": 64,
+        "pattern": "^[0-9a-f]{64}$",
+        "type": "string"
+      },
+      "seed": {
+        "maximum": 2147483647,
+        "minimum": 0,
+        "type": "integer"
+      }
+    },
+    "required": [
+      "prompt",
+      "kit_manifest_sha256"
+    ],
+    "type": "object"
+  },
+  "BeatPromptSubmitRequest": {
+    "additionalProperties": false,
+    "properties": {
+      "prompt": {
+        "maxLength": 2000,
+        "minLength": 1,
+        "pattern": "\\S",
+        "type": "string"
+      },
+      "title": {
+        "maxLength": 120,
+        "minLength": 1,
+        "pattern": "\\S",
+        "type": "string"
+      },
+      "kit_id": {
+        "maxLength": 80,
+        "minLength": 1,
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]*$",
+        "type": "string"
+      },
+      "kit_manifest_sha256": {
+        "maxLength": 64,
+        "minLength": 64,
+        "pattern": "^[0-9a-f]{64}$",
+        "type": "string"
+      },
+      "seed": {
+        "maximum": 2147483647,
+        "minimum": 0,
+        "type": "integer"
+      },
+      "quote_id": {
+        "pattern": "^[0-9a-f]{32}$",
+        "type": "string"
+      },
+      "transfers_confirmed": {
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "prompt",
+      "kit_manifest_sha256",
+      "quote_id",
+      "transfers_confirmed"
+    ],
+    "type": "object"
+  },
+  "BeatPromptPublishRequest": {
+    "additionalProperties": false,
+    "properties": {
+      "count": {
+        "maximum": 10,
+        "minimum": 1,
+        "type": "integer"
+      }
+    },
+    "type": "object"
+  },
+  "BeatPromptJob": {
+    "additionalProperties": false,
+    "properties": {
+      "id": {
+        "pattern": "^[0-9a-f]{32}$",
+        "type": "string"
+      },
+      "status": {
+        "enum": [
+          "queued",
+          "planning",
+          "ready",
+          "failed",
+          "submission_unknown",
+          "interrupted"
+        ],
+        "type": "string"
+      },
+      "created_at": {
+        "type": "string"
+      },
+      "updated_at": {
+        "type": "string"
+      },
+      "request": {
+        "$ref": "#/$defs/BeatPromptRequest"
+      },
+      "receipt_id": {
+        "pattern": "^[0-9a-f]{32}$",
+        "type": "string"
+      },
+      "receipt": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/OpenRouterReceipt"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "summary": {
+        "maxLength": 1000,
+        "type": "string"
+      },
+      "warnings": {
+        "items": {
+          "type": "string"
+        },
+        "maxItems": 6,
+        "type": "array"
+      },
+      "document": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/BeatDocument"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "error_code": {
+        "maxLength": 80,
+        "type": "string"
+      },
+      "created_documents": {
+        "items": {
+          "$ref": "#/$defs/BeatDocumentSummary"
+        },
+        "maxItems": 10,
+        "type": "array"
+      }
+    },
+    "required": [
+      "id",
+      "status",
+      "created_at",
+      "updated_at",
+      "request",
+      "receipt_id"
+    ],
+    "type": "object"
+  },
+  "BeatPromptJobs": {
+    "additionalProperties": false,
+    "properties": {
+      "jobs": {
+        "items": {
+          "$ref": "#/$defs/BeatPromptJob"
+        },
+        "maxItems": 100,
+        "type": "array"
+      },
+      "history_incomplete": {
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "jobs"
     ],
     "type": "object"
   },
@@ -47215,6 +47757,22 @@ export function parseVideoProject(value: unknown): VideoProject {
   return value
 }
 
+function isLyricTimingLine(value: unknown): value is LyricTimingLine {
+  return decodeSchema(schemas.LyricTimingLine, value, schemas)
+}
+export function parseLyricTimingLine(value: unknown): LyricTimingLine {
+  if (!isLyricTimingLine(value)) throw new TypeError("Invalid LyricTimingLine response")
+  return value
+}
+
+function isLyricTimingReport(value: unknown): value is LyricTimingReport {
+  return decodeSchema(schemas.LyricTimingReport, value, schemas)
+}
+export function parseLyricTimingReport(value: unknown): LyricTimingReport {
+  if (!isLyricTimingReport(value)) throw new TypeError("Invalid LyricTimingReport response")
+  return value
+}
+
 function isCreateDialogueReelRequest(value: unknown): value is CreateDialogueReelRequest {
   return decodeSchema(schemas.CreateDialogueReelRequest, value, schemas)
 }
@@ -49620,6 +50178,46 @@ function isBeatRenderManifest(value: unknown): value is BeatRenderManifest {
 }
 export function parseBeatRenderManifest(value: unknown): BeatRenderManifest {
   if (!isBeatRenderManifest(value)) throw new TypeError("Invalid BeatRenderManifest response")
+  return value
+}
+
+function isBeatPromptRequest(value: unknown): value is BeatPromptRequest {
+  return decodeSchema(schemas.BeatPromptRequest, value, schemas)
+}
+export function parseBeatPromptRequest(value: unknown): BeatPromptRequest {
+  if (!isBeatPromptRequest(value)) throw new TypeError("Invalid BeatPromptRequest response")
+  return value
+}
+
+function isBeatPromptSubmitRequest(value: unknown): value is BeatPromptSubmitRequest {
+  return decodeSchema(schemas.BeatPromptSubmitRequest, value, schemas)
+}
+export function parseBeatPromptSubmitRequest(value: unknown): BeatPromptSubmitRequest {
+  if (!isBeatPromptSubmitRequest(value)) throw new TypeError("Invalid BeatPromptSubmitRequest response")
+  return value
+}
+
+function isBeatPromptPublishRequest(value: unknown): value is BeatPromptPublishRequest {
+  return decodeSchema(schemas.BeatPromptPublishRequest, value, schemas)
+}
+export function parseBeatPromptPublishRequest(value: unknown): BeatPromptPublishRequest {
+  if (!isBeatPromptPublishRequest(value)) throw new TypeError("Invalid BeatPromptPublishRequest response")
+  return value
+}
+
+function isBeatPromptJob(value: unknown): value is BeatPromptJob {
+  return decodeSchema(schemas.BeatPromptJob, value, schemas)
+}
+export function parseBeatPromptJob(value: unknown): BeatPromptJob {
+  if (!isBeatPromptJob(value)) throw new TypeError("Invalid BeatPromptJob response")
+  return value
+}
+
+function isBeatPromptJobs(value: unknown): value is BeatPromptJobs {
+  return decodeSchema(schemas.BeatPromptJobs, value, schemas)
+}
+export function parseBeatPromptJobs(value: unknown): BeatPromptJobs {
+  if (!isBeatPromptJobs(value)) throw new TypeError("Invalid BeatPromptJobs response")
   return value
 }
 

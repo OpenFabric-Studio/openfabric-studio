@@ -72,7 +72,8 @@ from .orchestrator.manager import manager
 from . import ace_jobs, audio_exports, audio_versions, audiobooks, audiobook_publish, audiobook_workflows, audiobook_review, ebook_import, midi, module_jobs, native_yue, optional_engines, speech_clone, reference_imports, stems, tagging, video_character_training, video_character_comparison, video_jobs, voice_build, voice_comparisons, yue_jobs, yue_upload
 from .job_lifecycle import await_cleanup
 from . import cloud_music, local_music, stable_lora, music_training, training_captions, music_queue, openrouter_client, speaker_review, reading_media, character_swaps, video_scenes, clip_hosting
-from . import music_analysis, music_artifacts, beat_jobs, replacement_jobs, mashups, regional_datasets, beat_song_mix, song_sources
+from . import music_analysis, music_artifacts, beat_jobs, beat_prompt, replacement_jobs, mashups, regional_datasets, beat_song_mix, song_sources
+from .api.routes_beat_prompt import router as beat_prompt_router
 
 
 @asynccontextmanager
@@ -93,6 +94,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         await music_analysis.recover()
         await music_artifacts.recover()
         await beat_jobs.recover()
+        await beat_prompt.recover()
         await replacement_jobs.recover()
         await mashups.recover()
         await beat_song_mix.recover()
@@ -144,6 +146,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                         music_analysis.shutdown(),
                         music_artifacts.shutdown(),
                         beat_jobs.shutdown(),
+                        beat_prompt.shutdown(),
                         replacement_jobs.shutdown(),
                         mashups.shutdown(),
                         beat_song_mix.shutdown(),
@@ -187,6 +190,7 @@ async def invalid_request(_request: Request, exc: RequestValidationError) -> JSO
 app.include_router(orchestrator_router)
 app.include_router(desktop_runtime_router)
 app.include_router(openrouter_router)
+app.include_router(beat_prompt_router)
 app.include_router(clip_host_router)
 app.include_router(cloud_music_router)
 app.include_router(local_music_router)
