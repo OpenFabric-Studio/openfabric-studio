@@ -20,6 +20,7 @@ class CloudMusicJob(ProviderContract):
     receipt: OpenRouterReceipt | None = None
     track: SavedTrack | None = None
     output_sha256: Digest | None = None
+    audio_format: Literal['wav','mp3'] | None = None
     can_retry_save: bool = False
     error_code: str = Field(default='',max_length=80)
 

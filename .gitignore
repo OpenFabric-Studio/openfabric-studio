@@ -9,6 +9,7 @@ __pycache__/
 # Frontend
 frontend/node_modules/
 frontend/dist/
+/node_modules/
 
 # External model repos (cloned + patched by setup_models.ps1, not vendored)
 external/ACE-Step-1.5/

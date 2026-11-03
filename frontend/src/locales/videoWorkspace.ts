@@ -58,6 +58,12 @@ export const videoErrorsEn = {
   video_work_busy: 'Local generation or training is using the accelerator. Wait or cancel it before starting other model work.', worker_identity_unverified: 'An interrupted worker could not be identified safely. Inspect the backend log before retrying.',
   overlay_text_too_large: 'This text does not fit the export frame. Shorten it or reduce the text size.', nothing_to_resume: 'There is no failed or cancelled work to resume.',
   visual_quality_unverified: 'Visual quality and GPU memory use require testing with your material.', lyrics_require_explicit_timing: 'Titles and lyrics use the start and end times you enter.',
+  no_lyrics: 'Save lyrics on this song before timing them.',
+  whisper_missing: 'Install whisper-cli before timing lyrics. Models are not downloaded for this step.',
+  whisper_model_missing: 'The Whisper model file is missing. Set it up locally before timing lyrics.',
+  lyric_timing_failed: 'Lyric timing failed. Enter start and end times for these lines yourself.',
+  lyric_timing_timeout: 'Lyric timing took too long. Enter the times yourself or try again.',
+  too_many_overlays: 'This project already has 100 timed text items. Remove some before adding timed lyrics.',
 }
 
 export const videoWorkspaceEn = {
@@ -95,7 +101,11 @@ export const videoWorkspaceEn = {
   previewShot: 'Preview this shot', reviewPreviews: 'Review previews', previewHint: 'Start with a 2–4 second shot. Review identity, movement and artifacts before spending time on a full song.',
   previewGoal: '4. Compare and approve shots', variantCount: 'Variants per selected shot', previewSelected: 'Generate selected previews', noVariants: 'This shot has no previews yet.', variantVideo: 'Shot variant with seed {seed}', details: 'Prompt, settings and timings', approved: 'Approved', approve: 'Approve this variant', retryShot: 'Generate another variant', continueExport: 'Continue to render and export',
   exportGoal: '5. Render and export', reuseHint: '{approved} of {total} shots approved. Render reuses matching approvals and generates missing shots; export only uses approved clips.', aspect: 'Export framing', encodeQuality: 'Export encoding', high: 'High', exportHint: 'Export crops to the selected aspect ratio. Encoding quality cannot restore missing visual detail.',
-  includeText: 'Include timed titles and lyrics', overlays: 'Timed text', addText: 'Add text', text: 'Text', end: 'End at', position: 'Text placement', top: 'Top', center: 'Center', bottom: 'Bottom', textSize: 'Text size', color: 'Text color', render: 'Render missing shots and assemble', exportApproved: 'Export approved clips', finishedVideo: 'Finished project video', chooseSong: 'Create or choose a saved project first.',
+  includeText: 'Include timed titles and lyrics', overlays: 'Timed text', addText: 'Add text', text: 'Text', end: 'End at', position: 'Text placement', top: 'Top', center: 'Center', bottom: 'Bottom', textSize: 'Text size', color: 'Text color',
+  timeLyrics: 'Time lyrics from this song',
+  timeLyricsHint: 'Whisper listens to the saved vocal when one exists, otherwise the mix. Matched lines become lyric captions you can edit before export. Unmatched lines are listed and are not added. This replaces existing lyric captions. Titles stay.',
+  unmatchedLyrics: 'These lines need a start and end time.',
+  render: 'Render missing shots and assemble', exportApproved: 'Export approved clips', finishedVideo: 'Finished project video', chooseSong: 'Create or choose a saved project first.',
   previousVideos: 'Earlier video jobs', search: 'Search videos', filter: 'Status', all: 'All', previous: 'Previous', next: 'Next',
   status: { draft: 'Draft', queued: 'Queued', running: 'Running', ready: 'Ready', failed: 'Failed', cancelled: 'Cancelled' },
 }

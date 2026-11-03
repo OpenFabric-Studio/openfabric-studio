@@ -303,6 +303,7 @@ export function useVideoWorkspace() {
   function cloudResume(variantId: string) { return action((row, signal) => api.resumeCloudVideo(row.id, { revision: row.revision, variant_id: variantId }, signal), 'preview', false) }
   function render() { return action((row, signal) => api.renderVideoProject(row.id, { revision: row.revision, reuse_completed: true }, signal), 'export') }
   function analyze() { return action((row, signal) => api.analyzeVideoProject(row.id, { revision: row.revision }, signal), 'storyboard') }
+  function timeLyrics() { return action((row, signal) => api.timeVideoLyrics(row.id, { revision: row.revision }, signal), 'export') }
   function approve(shotId: string, variantId: string) { return action((row, signal) => api.approveVideoVariant(row.id, shotId, { revision: row.revision, variant_id: variantId }, signal)) }
   function resume() { return action((row, signal) => api.resumeVideoProject(row.id, { revision: row.revision }, signal)) }
   function cancel() { return action((row, signal) => api.cancelVideoProject(row.id, signal), undefined, false) }
@@ -396,5 +397,5 @@ export function useVideoWorkspace() {
   onUnmounted(() => { alive = false; generation++; lifetime.abort(); actionController?.abort(); loop.stop(); if (clock !== undefined) clearInterval(clock); if (saveTimer !== undefined) clearTimeout(saveTimer) })
   return { tracks, projects, legacyVideos, project, draft, step, selectedShotId, selectedPreviewIds, variantsPerShot, trackId,
     selectedTrack, selectedShot, savedShot, loading, acting, saving, dirty, error, saveError, serverBusy, readiness, now, undoStack, active, readOnly, problem, coverageEnd, approvalCount,
-    save, selectProject, reloadProject, removeProject, createProject, action, cloudSubmit, cloudResume, detachAdapter, preview, render, analyze, approve, resume, cancel, duplicate, exportVideo, upload, uploadSpeech, clearSpeech, speakLine, applyCharacter, applyTrainedCharacter, editShots, undo, redo, refreshCue, addShot }
+    save, selectProject, reloadProject, removeProject, createProject, action, cloudSubmit, cloudResume, detachAdapter, preview, render, analyze, timeLyrics, approve, resume, cancel, duplicate, exportVideo, upload, uploadSpeech, clearSpeech, speakLine, applyCharacter, applyTrainedCharacter, editShots, undo, redo, refreshCue, addShot }
 }

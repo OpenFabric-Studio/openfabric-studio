@@ -15,7 +15,7 @@ vi.mock('../../api/localEngines', async original => ({ ...await original<typeof 
   listLocalEngines: vi.fn().mockResolvedValue({ video_engine: 'ltx', video_preference: 'ltx', note: 'Song videos stay on LTX.', engines: [] }),
 }))
 vi.mock('../../api/tracks', async (original) => ({ ...await original<typeof import('../../api/tracks')>(), listTracks: vi.fn() }))
-vi.mock('../../api/videos', async (original) => ({ ...await original<typeof import('../../api/videos')>(), listVideoProjects: vi.fn(), getVideoProject: vi.fn(), deleteVideoProject: vi.fn(), listVideos: vi.fn(), otherWorkBusy: vi.fn(), videoReadiness: vi.fn(), createVideoProject: vi.fn(), updateVideoProject: vi.fn(), analyzeVideoProject: vi.fn(), previewVideoProject: vi.fn(), renderVideoProject: vi.fn(), exportVideoProject: vi.fn(), uploadVideoReference: vi.fn() }))
+vi.mock('../../api/videos', async (original) => ({ ...await original<typeof import('../../api/videos')>(), listVideoProjects: vi.fn(), getVideoProject: vi.fn(), deleteVideoProject: vi.fn(), listVideos: vi.fn(), otherWorkBusy: vi.fn(), videoReadiness: vi.fn(), createVideoProject: vi.fn(), updateVideoProject: vi.fn(), analyzeVideoProject: vi.fn(), timeVideoLyrics: vi.fn(), previewVideoProject: vi.fn(), renderVideoProject: vi.fn(), exportVideoProject: vi.fn(), uploadVideoReference: vi.fn() }))
 let app: App | undefined
 let project: VideoProject
 beforeEach(() => {
@@ -179,6 +179,24 @@ it('allows an image-based shot with an invalid stored description to be repaired
   expect(document.activeElement).toBe(repair)
   expect(document.body.textContent).toContain('does not change image motion')
   expect([...document.querySelectorAll('[role=alert]')].some(alert => alert.textContent?.includes('Write a scene description'))).toBe(false)
+})
+
+it('times saved lyrics on the export step and lists lines that stay manual', async () => {
+  const timed = { ...project, revision: project.revision + 1, overlays: [{ id: 'd'.repeat(32), kind: 'lyric' as const, text: 'Hello there', start_sec: 0.2, end_sec: 1.1, position: 'bottom' as const, font_size: 36, color: '#ffffff' }],
+    lyric_timing: { source: 'mix' as const, lines: [{ text: 'Hello there', matched: true, similarity: 1, start_sec: 0.2, end_sec: 1.1 }, { text: 'nothing like the audio', matched: false, similarity: 0.1 }] } }
+  vi.mocked(api.timeVideoLyrics).mockResolvedValue(timed)
+  await mount(); button('5 Export').click(); await flush()
+  button('Time lyrics from this song').click(); await flush()
+  expect(api.timeVideoLyrics).toHaveBeenCalledWith(project.id, { revision: 1 }, expect.any(AbortSignal))
+  expect(document.querySelector('[data-unmatched-lyrics]')?.textContent).toContain('nothing like the audio')
+  expect(document.querySelector('[data-unmatched-lyrics]')?.textContent).toContain('These lines need a start and end time.')
+  expect(document.querySelector<HTMLTextAreaElement>('textarea')?.value).toBe('Hello there')
+})
+
+it('keeps lyric timing off a silent video', async () => {
+  project = videoProjectFixture('f'.repeat(32), null)
+  await mount(); button('5 Export').click(); await flush()
+  expect(document.querySelector('[data-lyric-timing]')).toBeNull()
 })
 
 it('shows distinct render and approved-export explanations with an approval blocker', async () => {

@@ -6,7 +6,37 @@ These workspaces are experimental. A completed CPU render verifies its artifacts
 
 ## Create and reuse a beat
 
-1. Open **Beat Maker**, create or open a saved beat, and choose a compatible kit. The starter kit supplies procedural drums. Regional presets describe candidate arrangements; missing instruments and unreviewed musical assumptions remain visible.
+In **Easy**, describe a beat and use **Review estimate (free)**. Refresh models
+if requested, then review the exact transferred prompt and kit metadata before
+approving **Plan beat**. The app uses GPT-4.1 Mini through your OpenRouter
+connection to write actual drum and pitched notes. Only the description and kit
+metadata are sent; audio and the local plan name stay on your computer.
+
+Review the saved plan's BPM, meter, sections, parts and note counts. Choose 1–10
+variations and **Save planned variations (local)**. The first keeps the planned
+notes; later variations change timing and dynamics. Publication can be retried
+with the same count without duplicating the batch. **Render these beats** creates
+local audio and stems; **Edit first beat** opens its saved grid in Advanced.
+
+The starter kit provides drums and one synthetic pitched tone. Describing a piano
+or regional instrument does not install its samples. Only usable default sample
+mappings are offered; kits without any fail before quoting. A provider can charge
+for an unusable score. Its response is retained
+before score validation, and uncertain requests are never repeated automatically.
+Reload or **Refresh plan history** reconnects to accepted work. If the outcome is
+unknown, check OpenRouter activity before deliberately buying another plan.
+
+Example briefs:
+
+- “88 BPM in C minor, swung hats, a syncopated kick, sparse bass notes and three
+  chord voices. Two quiet intro bars, then a fuller four-bar groove and a fill.”
+- “124 BPM, straight 4/4, steady kick, offbeat hats and a pulsing octave bass.
+  Alternate two phrases, with fewer percussion hits in the first.”
+
+The existing **Or build locally with style controls** section works without a
+cloud plan. Advanced authoring and rendering also remain local:
+
+1. Open **Beat Maker**, create or open a saved beat, and choose a compatible kit. The starter kit supplies drums and a synthetic pitched tone. Regional presets describe candidate arrangements; missing instruments and unreviewed musical assumptions remain visible.
 2. Edit the grid, notes, velocity, chance, ratchets and timing. Save the revision before rendering or applying a transform. MIDI approximates some audio-only articulations; inspect its warnings.
 3. Preview a pattern, then render the full arrangement. Completed full renders provide audio, aligned stems, MIDI and authoring JSON. Open the pinned revision in the editor to arrange its lanes.
 4. Use a completed render as a Stable audio reference, queue variations, or open **Build a song from audio** for ACE-Step. The handoff chooses a source; it never approves storage or starts generation.

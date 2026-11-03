@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { analyzeVideoProject, approveVideoVariant, cancelVideoProject, createVideoProject, deleteVideoProject, duplicateVideoProject, exportVideoProject, getVideoProject, listVideoProjects, previewVideoProject, renderVideoProject, resumeVideoProject, updateVideoProject, uploadVideoReference, videoReadiness } from './videos'
+import { analyzeVideoProject, approveVideoVariant, cancelVideoProject, createVideoProject, deleteVideoProject, duplicateVideoProject, exportVideoProject, getVideoProject, listVideoProjects, previewVideoProject, renderVideoProject, resumeVideoProject, timeVideoLyrics, updateVideoProject, uploadVideoReference, videoReadiness } from './videos'
 import { videoReadinessFixture } from '../views/video/videoFixtures'
 
 const project = { id: 'a'.repeat(32), revision: 2, track_id: 1, track_title: 'Song', name: 'Video', duration_sec: 20,
@@ -32,7 +32,7 @@ describe('video project API boundaries', () => {
     expect(fetch).toHaveBeenCalledWith(`/api/videos/projects/${project.id}/shots/${'b'.repeat(32)}/approve`, expect.objectContaining({ method: 'POST' }))
   })
   it.each([
-    ['analyze', analyzeVideoProject], ['duplicate', duplicateVideoProject], ['resume', resumeVideoProject],
+    ['analyze', analyzeVideoProject], ['align-lyrics', timeVideoLyrics], ['duplicate', duplicateVideoProject], ['resume', resumeVideoProject],
   ])('sends the reviewed revision and owned abort signal to %s', async (action, request) => {
     const fetch = vi.fn().mockResolvedValue(response())
     vi.stubGlobal('fetch', fetch)

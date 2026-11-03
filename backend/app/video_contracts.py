@@ -272,6 +272,27 @@ class VideoProjectJob(VideoContract):
     timings: list[VideoPhaseTiming] = Field(default_factory=list)
 
 
+class LyricTimingLine(VideoContract):
+    text: str = Field(min_length=1, max_length=500)
+    matched: bool
+    similarity: float = Field(ge=0, le=1)
+    start_sec: float | None = Field(default=None, ge=0, le=21600)
+    end_sec: float | None = Field(default=None, gt=0, le=21600)
+
+    @model_validator(mode="after")
+    def matched_span(self) -> LyricTimingLine:
+        if self.matched and (self.start_sec is None or self.end_sec is None or self.end_sec <= self.start_sec):
+            raise ValueError("matched_line_needs_times")
+        if not self.matched and (self.start_sec is not None or self.end_sec is not None):
+            raise ValueError("unmatched_line_has_times")
+        return self
+
+
+class LyricTimingReport(VideoContract):
+    source: Literal["vocal", "mix"]
+    lines: list[LyricTimingLine] = Field(default_factory=list, max_length=400)
+
+
 class VideoProject(VideoContract):
     id: VideoId
     revision: int = Field(ge=1)
@@ -302,6 +323,7 @@ class VideoProject(VideoContract):
     overlays: list[VideoOverlay] = Field(default_factory=list, max_length=100)
     markers: list[VideoMarker] = Field(default_factory=list, max_length=4000)
     analysis: VideoSongAnalysis | None = None
+    lyric_timing: LyricTimingReport | None = None
     job: VideoProjectJob | None = None
     file_url: str = ""
     poster_url: str = ""
@@ -605,6 +627,8 @@ class VideoReadinessResponse(VideoContract):
 
 VIDEO_CLIENT_MODELS: list[type[BaseModel]] = [
     VideoProject,
+    LyricTimingLine,
+    LyricTimingReport,
     CreateDialogueReelRequest,
     RefreshDialogueCueRequest,
     VideoProjectsResponse,

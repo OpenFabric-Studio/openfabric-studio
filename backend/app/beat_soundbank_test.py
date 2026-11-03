@@ -3,15 +3,23 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import sys
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
-from app.beat_render import style_palette
+from app.beat_render import _gm_known_good, style_palette
 from app.beat_soundbank import ArrangementNote, arrangement_midi, generaluser_bank, render_soundbank, soundbank_available
 
 
 class SoundbankMidiTests(unittest.TestCase):
+    def test_mac_binary_validation_does_not_call_unavailable_posix_apis_on_windows(self) -> None:
+        with patch('app.beat_render.sys.platform', 'win32'), patch.object(os, 'getuid', create=True,
+                side_effect=AssertionError('POSIX identity unavailable')) as getuid:
+            self.assertFalse(_gm_known_good(Path(sys.executable).resolve(), Path(__file__)))
+        getuid.assert_not_called()
+
     def test_styles_use_different_sampled_instruments(self) -> None:
         straight = style_palette('hiphop', 0.5)
         swung = style_palette('hiphop', 0.62)

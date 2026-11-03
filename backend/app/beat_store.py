@@ -64,14 +64,20 @@ def _revision(connection: sqlite3.Connection, document: BeatDocument, timestamp:
         (document.id, document.revision, canonical_json(document).decode('ascii'), document_sha256(document), timestamp))
 
 
-def create(document: BeatDocument) -> BeatDocument:
+def insert_document(connection: sqlite3.Connection, document: BeatDocument, timestamp: str) -> BeatDocument:
+    """Insert owned metadata and its revision inside the caller's transaction."""
     document = _owned(document, uuid.uuid4().hex, 0)
+    connection.execute('INSERT INTO beat_documents(id,revision,body_json,created_at,updated_at) VALUES(?,?,?,?,?)',
+        (document.id, 0, canonical_json(document).decode('ascii'), timestamp, timestamp))
+    _revision(connection, document, timestamp)
+    return document
+
+
+def create(document: BeatDocument) -> BeatDocument:
     connection, timestamp = _connection(), now()
     connection.execute('BEGIN IMMEDIATE')
     try:
-        connection.execute('INSERT INTO beat_documents(id,revision,body_json,created_at,updated_at) VALUES(?,?,?,?,?)',
-            (document.id, 0, canonical_json(document).decode('ascii'), timestamp, timestamp))
-        _revision(connection, document, timestamp)
+        document = insert_document(connection, document, timestamp)
         connection.commit()
     except BaseException:
         connection.rollback()

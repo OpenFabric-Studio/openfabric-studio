@@ -10,6 +10,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 import wave
+import numpy as np
+import soundfile as sf
 from pydantic import TypeAdapter, ValidationError
 from . import db, openrouter_catalog as catalog, openrouter_requests as requests
 from .cloud_music_contracts import CloudMusicJob, CloudMusicJobs, CloudMusicSubmitRequest
@@ -27,7 +29,7 @@ _closing=False
 @dataclass(frozen=True)
 class MusicAudio:
     data: bytes
-    format: Literal['wav']
+    format: Literal['wav','mp3']
 
 
 def migrate(connection: sqlite3.Connection) -> None:
@@ -60,7 +62,7 @@ def get(identifier: str) -> CloudMusicJob:
         if track is not None: job.track=track_response(track)
     if job.receipt is None and job.track is None:
         job.status='submission_unknown'; job.error_code='provider_receipt_unavailable'
-    job.can_retry_save=job.status=='failed' and job.receipt is not None and job.output_sha256 is not None and _output(job).is_file()
+    job.can_retry_save=job.status=='failed' and job.receipt is not None and job.output_sha256 is not None and _retained(job).is_file()
     return job
 
 
@@ -74,36 +76,53 @@ def list_jobs() -> CloudMusicJobs:
     return CloudMusicJobs(jobs=jobs,history_incomplete=incomplete)
 
 
-def _output(job: CloudMusicJob, suffix: str='wav') -> Path:
+def _output(job: CloudMusicJob, suffix: str | None=None) -> Path:
     directory=db.model_dir('openrouter')
     if directory.is_symlink() or directory.resolve().parent != db.FILES_DIR.resolve(): raise OpenRouterError('music_storage_unavailable')
-    path=directory/f'{job.id}.{suffix}'
+    path=directory/f'{job.id}.{suffix or job.audio_format or "wav"}'
     if path.is_symlink(): raise OpenRouterError('music_storage_unavailable')
     return path
 
 
-def _validate(path: Path) -> float:
-    with wave.open(str(path), 'rb') as audio:
-        channels=audio.getnchannels(); rate=audio.getframerate(); frames=audio.getnframes(); width=audio.getsampwidth()
-        if channels not in (1,2) or width not in (2,3,4) or not 8000<=rate<=192000 or not 0<frames/rate<=600:
+def _retained(job: CloudMusicJob) -> Path:
+    for suffix in ('download','pending.wav'):
+        path=_output(job,suffix)
+        if path.is_file(): return path
+    return _output(job)
+
+
+def _validate(path: Path) -> tuple[float,Literal['wav','mp3']]:
+    try:
+        info=sf.info(path)
+        extension: Literal['wav','mp3']
+        if info.format=='WAV' and info.subtype in {'PCM_16','PCM_24','PCM_32'}:
+            extension='wav'
+            # libsndfile clamps truncated WAV headers; keep the original frame-count check.
+            with wave.open(str(path),'rb') as wav:
+                if wav.getnframes()!=info.frames: raise OpenRouterError('invalid_music_audio',502)
+        elif info.format=='MP3': extension='mp3'
+        else: raise OpenRouterError('invalid_music_audio',502)
+        if info.channels not in (1,2) or not 8000<=info.samplerate<=192000 or not 0<info.frames/info.samplerate<=600:
             raise OpenRouterError('invalid_music_audio',502)
-        remaining=frames
-        while remaining:
-            count=min(remaining,65536)
-            if len(audio.readframes(count))!=count*channels*width: raise OpenRouterError('invalid_music_audio',502)
-            remaining-=count
-        return frames/rate*1000
+        frames=0
+        with sf.SoundFile(path) as audio:
+            while True:
+                block=audio.read(65536,dtype='float32')
+                if not len(block): break
+                frames+=len(block)
+                if frames>600*info.samplerate or not np.isfinite(block).all(): raise OpenRouterError('invalid_music_audio',502)
+        # MP3 headers may estimate duration; encoder padding is excluded by the decoder.
+        if not frames or extension=='wav' and frames!=info.frames: raise OpenRouterError('invalid_music_audio',502)
+        return frames/info.samplerate*1000,extension
+    except (OSError,RuntimeError,ValueError,wave.Error,EOFError) as error:
+        raise OpenRouterError('invalid_music_audio',502) from error
 
 
 def _publish(job: CloudMusicJob, result: MusicAudio) -> None:
     if not 0<len(result.data)<=80*1024*1024: raise OpenRouterError('invalid_music_audio',502)
-    temporary=_output(job,'pending.wav'); output=_output(job)
-    try:
-        with temporary.open('xb') as handle: handle.write(result.data); handle.flush(); os.fsync(handle.fileno())
-        _validate(temporary)
-        temporary.replace(output)
-    finally:
-        temporary.unlink(missing_ok=True)
+    # Retain the paid response before format validation or catalog publication.
+    with _output(job,'download').open('xb') as handle:
+        handle.write(result.data); handle.flush(); os.fsync(handle.fileno())
     _save_track(job)
 
 
@@ -120,21 +139,30 @@ def _digest(path: Path) -> str:
 
 def _save_track(job: CloudMusicJob) -> None:
     if job.track is not None: return
+    source=_retained(job)
+    if job.output_sha256 is None or _digest(source)!=job.output_sha256: raise OpenRouterError('music_output_changed',409)
+    duration,extension=_validate(source)
+    job.audio_format=extension; _store(job)
     output=_output(job)
-    if job.output_sha256 is None or _digest(output)!=job.output_sha256: raise OpenRouterError('music_output_changed',409)
-    duration=_validate(output)
+    if source!=output:
+        try: os.link(source,output,follow_symlinks=False)
+        except FileExistsError as error:
+            if _digest(output)!=job.output_sha256: raise OpenRouterError('music_output_changed',409) from error
     receipt=requests.get(job.receipt_id)
-    params: JsonObject={'provider':'openrouter','model_id':job.request.model,'prompt':job.request.prompt,
-        'receipt':_json.validate_json(receipt.model_dump_json()),'seed':job.request.seed,'cloud_music_job_id':job.id}
-    db.insert_track(model='openrouter',title=job.title or 'Cloud music',lyrics='',seed=job.request.seed,duration_ms=duration,
+    params: JsonObject={'provider':'openrouter','model_id':job.request.model,'prompt':catalog.music_prompt(job.request),
+        'receipt':_json.validate_json(receipt.model_dump_json()),'seed':job.request.seed,'cloud_music_job_id':job.id,
+        'request':_json.validate_json(job.request.model_dump_json())}
+    db.insert_track(model='openrouter',title=job.title or 'Cloud music',lyrics=job.request.brief.lyrics if job.request.brief is not None else '',seed=job.request.seed,duration_ms=duration,
         wall_ms=None,params=params,audio_path=output,abc_path=None,cloud_music_job_id=job.id)
+    if source!=output:
+        try: source.unlink()
+        except OSError: logger.warning('Retained cloud music staging link could not be removed')
 
 
 async def _generate(job: CloudMusicJob) -> MusicAudio:
     from .openrouter_client import OpenRouterClient
     result=await OpenRouterClient().complete_music(job.receipt_id,job.request,requests.get(job.receipt_id).quote_id)
-    if result.format!='wav': raise OpenRouterError('invalid_music_audio',502)
-    return MusicAudio(result.data,'wav')
+    return MusicAudio(result.data,result.format)
 
 
 async def _run(identifier: str) -> None:
@@ -160,7 +188,7 @@ async def _run(identifier: str) -> None:
 def submit(body: CloudMusicSubmitRequest) -> CloudMusicJob:
     if _closing: raise OpenRouterError('provider_shutting_down',503)
     if not body.transfers_confirmed: raise OpenRouterError('cloud_transfer_confirmation_required',422)
-    request=OpenRouterMusicRequest(model=body.model,prompt=body.prompt,seed=body.seed)
+    request=OpenRouterMusicRequest.model_validate(body.model_dump(exclude={'title','quote_id','transfers_confirmed'}))
     quote=catalog.validate_quote(body.quote_id,catalog.music_parameters(request))
     identifier=uuid.uuid4().hex
     receipt=requests.prepare(f'music:{identifier}',quote)
@@ -210,7 +238,7 @@ async def recover() -> None:
         if job.status not in {'queued','running'}: continue
         try:
             if job.track is not None: job.status='done'; job.error_code=''
-            elif _output(job).is_file():
+            elif _retained(job).is_file():
                 try: _save_track(job); job.status='done'; job.error_code=''
                 except Exception:
                     logger.exception('Cloud music local recovery failed'); job.status='failed'; job.error_code='music_save_failed'

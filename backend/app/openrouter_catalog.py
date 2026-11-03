@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 from .atomic_files import document_lock, write_object
+from .beat_prompt_score import BeatPromptScore
 from .config import DATA_DIR
 from .contracts import JsonObject
 from .openrouter_contracts import (MediaKind, OpenRouterCatalog, OpenRouterModel, OpenRouterPrice, OpenRouterQuote, OpenRouterQuoteRequest, OpenRouterSpeechRequest, OpenRouterVideoRequest, OpenRouterMusicRequest, OpenRouterImageEditRequest, OpenRouterVideoEditRequest)
@@ -24,6 +25,10 @@ _SPEECH = {'hexgrad/kokoro-82m','mistralai/voxtral-mini-tts-2603','fish-audio/s2
 # Published model pages explicitly price per song, while token fields are zero.
 _MUSIC = {'google/lyria-3-clip-preview':0.04,'google/lyria-3-pro-preview':0.08}
 _json: TypeAdapter[JsonObject] = TypeAdapter(JsonObject)
+BEAT_PLAN_MODEL = 'openai/gpt-4.1-mini'
+BEAT_PLAN_MAX_TOKENS = 16384
+BEAT_PLAN_SCHEMA = _json.validate_python(BeatPromptScore.model_json_schema())
+_BEAT_PLAN_SCHEMA_BYTES = len(json.dumps(BEAT_PLAN_SCHEMA,ensure_ascii=False,separators=(',',':'),allow_nan=False).encode('utf-8'))
 _LOCK = threading.RLock()
 _QUOTES: dict[str, tuple[OpenRouterQuote, OpenRouterQuoteRequest]] = {}
 
@@ -58,6 +63,21 @@ class _EndpointData(_Wire):
     endpoints: list[_Endpoint] = Field(max_length=64)
 class _Endpoints(_Wire):
     data: _EndpointData
+
+class _BeatPlanEndpoint(_Wire):
+    model_id: Literal['openai/gpt-4.1-mini']
+    tag: str = Field(min_length=1,max_length=160)
+    provider_name: str = Field(min_length=1,max_length=160)
+    pricing: dict[str,str | float] = Field(max_length=16)
+    supported_parameters: list[str] = Field(max_length=80)
+    max_completion_tokens: int = Field(ge=1,le=1000000)
+class _BeatPlanData(_Wire):
+    id: Literal['openai/gpt-4.1-mini']
+    name: str = Field(min_length=1,max_length=160)
+    architecture: _Architecture
+    endpoints: list[_BeatPlanEndpoint] = Field(min_length=1,max_length=64)
+class _BeatPlanEndpoints(_Wire):
+    data: _BeatPlanData
 
 class _ImageCapability(_Wire):
     type: Literal['enum','range','boolean']
@@ -175,8 +195,30 @@ def normalize_audio(value: object, kind: Literal['speech','music']) -> list[Open
             raise ValueError('catalog_invalid')
         result.append(_fingerprint(OpenRouterModel(id=wire.id,name=wire.name,kind=kind,fingerprint='0'*64,
             prices=[OpenRouterPrice(unit=('utf8_byte' if wire.id=='fish-audio/s2.1-pro' else 'character') if kind=='speech' else 'request',rate_usd=rate,source='live_catalog' if kind=='speech' else 'published_model_page')],
-            supported_voices=voices,supports_seed='seed' in wire.supported_parameters,warnings=[] if kind=='speech' else ['experimental_music','fixed_song_estimate_from_published_page'])))
+            supported_voices=voices,supports_seed='seed' in wire.supported_parameters,
+            supports_temperature=kind=='music' and 'temperature' in wire.supported_parameters,
+            supports_top_p=kind=='music' and 'top_p' in wire.supported_parameters,
+            warnings=[] if kind=='speech' else ['experimental_music','fixed_song_estimate_from_published_page'])))
     return result
+
+def normalize_beat_plan(value: object) -> OpenRouterModel:
+    data=_BeatPlanEndpoints.model_validate(value).data
+    endpoints=[endpoint for endpoint in data.endpoints if endpoint.tag=='openai']
+    if len(endpoints)!=1 or data.architecture.output_modalities!=['text']:
+        raise ValueError('catalog_invalid')
+    endpoint=endpoints[0]
+    if (endpoint.provider_name!='OpenAI' or endpoint.max_completion_tokens<BEAT_PLAN_MAX_TOKENS
+            or not {'max_tokens','seed','structured_outputs','response_format'}.issubset(endpoint.supported_parameters)):
+        raise ValueError('catalog_invalid')
+    rates={unit:_rate(raw) for unit,raw in endpoint.pricing.items()}
+    # No tools are requested; cached input must cost no more than the quoted base rate.
+    if (any(rate!=0 and unit not in {'prompt','completion','input_cache_read','web_search'} for unit,rate in rates.items())
+            or rates.get('input_cache_read',0)>rates['prompt']):
+        raise ValueError('catalog_price_unknown')
+    return _fingerprint(OpenRouterModel(id=BEAT_PLAN_MODEL,name=data.name,kind='beat_plan',fingerprint='0'*64,
+        prices=[OpenRouterPrice(unit='input_token',rate_usd=rates['prompt'],source='live_catalog'),
+            OpenRouterPrice(unit='output_token',rate_usd=rates['completion'],source='live_catalog')],
+        supports_seed=True,input_character_limit=10000))
 
 def apply_endpoints(model: OpenRouterModel, value: object) -> OpenRouterModel:
     data=_Endpoints.model_validate(value)
@@ -243,14 +285,41 @@ def speech_parameters(body: OpenRouterSpeechRequest) -> OpenRouterQuoteRequest:
     data=reference(body.reference_audio,'audio')
     return OpenRouterQuoteRequest(kind='speech',model_id=body.model,text=body.input,voice=body.voice,reference_bytes=len(data),reference_sha256=hashlib.sha256(data).hexdigest() if data else None,reference_transcript=body.reference_transcript)
 
+def music_prompt(body: OpenRouterMusicRequest) -> str:
+    brief=body.brief
+    if brief is None: return body.prompt
+    direction: list[tuple[str,str | int | None]]=[('Style',brief.style),('Mood',brief.mood),('BPM',brief.bpm),
+        ('Key',brief.key),('Instruments',brief.instruments),('Vocals',brief.vocals),('Language',brief.language),
+        ('Lyrics',brief.lyrics),('Structure',brief.structure),('Desired length',brief.desired_length)]
+    lines=[f'{label}: {str(value).strip()}' for label,value in direction if value is not None and str(value).strip()]
+    if not lines: return body.prompt
+    result='\n\n'.join(part for part in (body.prompt.strip(),'\n'.join(lines)) if part)
+    if len(result)>10000: raise OpenRouterError('input_too_large',422)
+    return result
+
 def music_parameters(body: OpenRouterMusicRequest) -> OpenRouterQuoteRequest:
-    return OpenRouterQuoteRequest(kind='music',model_id=body.model,text=body.prompt,seed=body.seed)
+    return OpenRouterQuoteRequest(kind='music',model_id=body.model,text=music_prompt(body),seed=body.seed,
+        temperature=body.temperature,top_p=body.top_p)
+
+def beat_plan_parameters(text: str, seed: int) -> OpenRouterQuoteRequest:
+    return OpenRouterQuoteRequest(kind='beat_plan',model_id=BEAT_PLAN_MODEL,text=text,seed=seed)
 
 def _estimate(body: OpenRouterQuoteRequest) -> OpenRouterQuote:
     model=require_model(body.model_id,body.kind)
     if not body.text.strip() or len(body.text)>model.input_character_limit: raise OpenRouterError('input_too_large',422)
+    if body.kind!='music' and (body.temperature is not None or body.top_p is not None):
+        raise OpenRouterError(f'{body.kind}_parameters_unsupported',422)
     transfers: list[Literal['prompt','text','reference_image','reference_audio','source_frame','reference_video']]=['text' if body.kind=='speech' else 'prompt']
-    if body.workflow!='generate':
+    if body.kind=='beat_plan':
+        if body.seed is None or body!=beat_plan_parameters(body.text,body.seed) or not model.supports_seed:
+            raise OpenRouterError('beat_plan_parameters_unsupported',422)
+        inputs=[price.rate_usd for price in model.prices if price.unit=='input_token']
+        outputs=[price.rate_usd for price in model.prices if price.unit=='output_token']
+        if not inputs or not outputs: raise OpenRouterError('catalog_price_unknown',409)
+        # Every UTF-8 byte counts as a token; reserve framing and the full output budget.
+        input_tokens=len(body.text.encode('utf-8'))+_BEAT_PLAN_SCHEMA_BYTES+1024
+        estimate=input_tokens*max(inputs)+BEAT_PLAN_MAX_TOKENS*max(outputs)
+    elif body.workflow!='generate':
         if not body.source_bytes or not body.reference_bytes or body.voice is not None or body.reference_transcript is not None or body.generate_audio:
             raise OpenRouterError('edit_parameters_unsupported',422)
         if body.seed is not None and not model.supports_seed: raise OpenRouterError('edit_parameters_unsupported',422)
@@ -300,10 +369,13 @@ def _estimate(body: OpenRouterQuoteRequest) -> OpenRouterQuote:
     else:
         if body.reference_bytes or body.voice or body.generate_audio or body.duration_seconds is not None: raise OpenRouterError('music_parameters_unsupported',422)
         if body.seed is not None and not model.supports_seed: raise OpenRouterError('music_parameters_unsupported',422)
+        if body.temperature is not None and not model.supports_temperature or body.top_p is not None and not model.supports_top_p:
+            raise OpenRouterError('music_parameters_unsupported',422)
         estimate=max(price.rate_usd for price in model.prices)
     limit=settings.load().estimate_limit_usd
     if limit is not None and estimate>limit: raise OpenRouterError('estimate_limit_exceeded',409)
-    result=OpenRouterQuote(id=uuid.uuid4().hex,kind=body.kind,model_id=model.id,model_fingerprint=model.fingerprint,request_fingerprint=digest(body),estimated_usd=estimate,expires_at=time.time()+300,transfers=transfers,warnings=model.warnings)
+    result=OpenRouterQuote(id=uuid.uuid4().hex,kind=body.kind,model_id=model.id,model_fingerprint=model.fingerprint,request_fingerprint=digest(body),estimated_usd=estimate,expires_at=time.time()+300,transfers=transfers,warnings=model.warnings,
+        prompt_preview=body.text if body.kind in {'music','beat_plan'} else None)
     return result
 
 def quote(body: OpenRouterQuoteRequest) -> OpenRouterQuote:

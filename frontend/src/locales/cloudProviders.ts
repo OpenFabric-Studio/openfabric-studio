@@ -1,10 +1,11 @@
 export const cloudProvidersEn = {
   sources: { none: 'none', session: 'this session', environment: 'environment variable', secure_store: 'system credential store' },
   sessionFallback: 'The system credential store could not save the key. It is available for this session only.', connectionUnverified: 'The provider connection could not be verified.',
-  units: { second: 'second', character: 'character', utf8_byte: 'UTF-8 byte', request: 'generation' },
+  units: { second: 'second', character: 'character', utf8_byte: 'UTF-8 byte', request: 'generation', input_token: 'input token', output_token: 'output token' },
+  beatPlan: 'Beat planning',
   warnings: { experimental_music: 'Music generation is experimental. Quality and duration can vary.', fixed_song_estimate_from_published_page: 'Song pricing uses the provider’s published per-generation rate; token rates do not describe this charge.', video_remote_retention: 'Video generation requires the provider to retain input and output while processing.', unknown: 'Additional provider limitations may apply. Check the model documentation.' },
   header: { unknown: 'OpenRouter status unavailable. Open provider settings.', disabled: 'OpenRouter disabled. Open provider settings.', missing_key: 'OpenRouter enabled; API key missing. Open provider settings.', configured: 'OpenRouter enabled; key configured. Connection is checked in provider settings.' },
-  title: 'Cloud providers', intro: 'Use your own OpenRouter key for optional cloud video, speech and experimental music. Local engines work independently.',
+  title: 'Cloud providers', intro: 'Use your own OpenRouter key for optional cloud video, speech, experimental music and beat planning. Local engines work independently.',
   enabled: 'Enable OpenRouter', key: 'OpenRouter API key', saveKey: 'Save key', removeKey: 'Remove stored key', persist: 'Remember in the system credential store',
   sessionOnly: 'Secure credential storage is unavailable. New keys stay in backend memory until the app closes. A previously saved key can only be removed when the store is available. You can also set OPENROUTER_API_KEY before starting the app.',
   configured: 'Key configured', missing: 'No key configured', source: 'Credential source: {source}',

@@ -1,7 +1,11 @@
 """Cloud music persists independently of the browser without retrying paid calls."""
 from __future__ import annotations
 import asyncio
+import hashlib
 import io
+import json
+import shutil
+import subprocess
 import tempfile
 import unittest
 import wave
@@ -44,10 +48,93 @@ class CloudMusicTests(unittest.IsolatedAsyncioTestCase):
         if row is None: self.fail('Missing track row')
         self.assertEqual(final.track.model,'openrouter'); self.assertTrue(Path(row['audio_path']).is_file())
         self.assertEqual(final.track.params['model_id'],self.quote.model_id)
+        self.assertEqual(final.track.params['prompt'],'Warm jazz'); self.assertEqual(final.track.lyrics,'')
+
+    async def test_complete_music_request_survives_submission_reload_and_track_save(self) -> None:
+        payload={**self.body().model_dump(),'brief':{'style':'Jazz','mood':'warm','bpm':120,'key':'C',
+            'instruments':'Piano','vocals':'Alto','language':'Spanish','lyrics':'Hello',
+            'structure':'Verse, chorus','desired_length':'about 2 minutes'},'temperature':0,'top_p':0.8,'seed':0}
+        body=CloudMusicSubmitRequest.model_validate(payload)
+        expected=body.model_dump(exclude={'title','quote_id','transfers_confirmed'})
+        generate=AsyncMock(return_value=cloud_music.MusicAudio(wav_bytes(),'wav'))
+        with patch.object(cloud_music,'_generate',new=generate),patch.object(cloud_music.catalog,'validate_quote',return_value=self.quote) as validate:
+            job=cloud_music.submit(body)
+            await cloud_music._tasks[job.id]
+            self.assertEqual(job.request.model_dump(),expected)
+            self.assertEqual(validate.call_args.args[1].temperature,0)
+            self.assertEqual(validate.call_args.args[1].top_p,0.8)
+        final=cloud_music.get(job.id)
+        self.assertEqual(generate.call_args.args[0].request.model_dump(),expected)
+        self.assertEqual(final.request.model_dump(),expected)
+        self.assertIsNotNone(final.track)
+        if final.track is None: self.fail('Missing saved track')
+        self.assertEqual(final.track.params['request'],expected)
+        with self.subTest(field='prompt'):
+            self.assertEqual(final.track.params['prompt'],cloud_music.catalog.music_prompt(body))
+        with self.subTest(field='lyrics'):
+            self.assertEqual(final.track.lyrics,'Hello')
+
+    async def test_legacy_stored_job_without_new_music_settings_still_loads(self) -> None:
+        job=cloud_music.submit(self.body()); await cloud_music.cancel(job.id)
+        row=self.connection.execute('SELECT payload_json FROM cloud_music_jobs WHERE id=?',(job.id,)).fetchone()
+        payload=json.loads(row['payload_json'])
+        payload['request']={'model':self.quote.model_id,'prompt':'Warm jazz','seed':None}
+        self.connection.execute('UPDATE cloud_music_jobs SET payload_json=? WHERE id=?',(json.dumps(payload),job.id)); self.connection.commit()
+        loaded=cloud_music.get(job.id)
+        self.assertEqual(loaded.request.prompt,'Warm jazz')
+        self.assertIsNone(loaded.request.brief); self.assertIsNone(loaded.request.temperature); self.assertIsNone(loaded.request.top_p)
     async def test_corrupt_media_never_becomes_a_track(self) -> None:
         with patch.object(cloud_music,'_generate',new=AsyncMock(return_value=cloud_music.MusicAudio(b'not audio','wav'))):
             job=cloud_music.submit(self.body()); await cloud_music._tasks[job.id]
         self.assertEqual(cloud_music.get(job.id).status,'failed'); self.assertEqual(db.list_tracks(),[])
+        self.assertEqual(cloud_music._output(job,'download').read_bytes(),b'not audio')
+
+    async def test_mp3_returned_for_a_wav_request_is_saved_in_its_actual_format(self) -> None:
+        ffmpeg=shutil.which('ffmpeg')
+        if ffmpeg is None: self.skipTest('ffmpeg is required to create a real MP3 fixture')
+        encoded=subprocess.run([ffmpeg,'-v','error','-f','wav','-i','pipe:0','-f','mp3','pipe:1'],input=wav_bytes(),capture_output=True,check=True,timeout=15).stdout
+        generate=AsyncMock(return_value=cloud_music.MusicAudio(encoded,'wav'))
+        with patch.object(cloud_music,'_generate',new=generate):
+            job=cloud_music.submit(self.body()); await cloud_music._tasks[job.id]
+        final=cloud_music.get(job.id)
+        self.assertEqual(final.status,'done'); self.assertIsNotNone(final.track)
+        if final.track is None: self.fail('Missing MP3 track')
+        row=db.get_track(final.track.id)
+        if row is None: self.fail('Missing MP3 row')
+        output=Path(row['audio_path'])
+        self.assertEqual(output.suffix,'.mp3'); self.assertEqual(output.read_bytes(),encoded)
+        self.assertEqual(generate.await_count,1)
+
+    async def test_failed_validation_preserves_download_for_local_retry_without_generation(self) -> None:
+        audio=wav_bytes(); generate=AsyncMock(return_value=cloud_music.MusicAudio(audio,'wav'))
+        with patch.object(cloud_music,'_generate',new=generate),patch.object(cloud_music,'_validate',side_effect=OpenRouterError('invalid_music_audio',502)):
+            job=cloud_music.submit(self.body()); await cloud_music._tasks[job.id]
+        self.assertEqual(cloud_music._output(job,'download').read_bytes(),audio)
+        self.assertTrue(cloud_music.get(job.id).can_retry_save)
+        final=cloud_music.retry_save(job.id)
+        self.assertEqual(final.status,'done'); self.assertEqual(generate.await_count,1)
+        self.assertEqual(len(db.list_tracks()),1)
+
+    async def test_recovery_adopts_download_saved_before_format_detection(self) -> None:
+        job=cloud_music.submit(self.body()); await cloud_music.cancel(job.id)
+        job=cloud_music.get(job.id); audio=wav_bytes()
+        job.status='running'; job.output_sha256=hashlib.sha256(audio).hexdigest(); cloud_music._store(job)
+        cloud_music._output(job,'download').write_bytes(audio)
+        with patch.object(cloud_music,'_generate',new=AsyncMock()) as generate:
+            await cloud_music.recover()
+        self.assertEqual(cloud_music.get(job.id).status,'done')
+        self.assertEqual(len(db.list_tracks()),1); generate.assert_not_called()
+
+    async def test_existing_destination_is_preserved_with_the_paid_download(self) -> None:
+        audio=wav_bytes()
+        with patch.object(cloud_music,'_generate',new=AsyncMock(return_value=cloud_music.MusicAudio(audio,'wav'))):
+            job=cloud_music.submit(self.body())
+            cloud_music._output(job).write_bytes(b'preserve existing bytes')
+            await cloud_music._tasks[job.id]
+        self.assertEqual(cloud_music.get(job.id).status,'failed')
+        self.assertEqual(cloud_music._output(job).read_bytes(),b'preserve existing bytes')
+        self.assertEqual(cloud_music._output(job,'download').read_bytes(),audio)
+        self.assertEqual(db.list_tracks(),[])
     async def test_unknown_submission_remains_unknown_after_recovery(self) -> None:
         generate=AsyncMock(side_effect=OpenRouterError('submission_unknown',409))
         with patch.object(cloud_music,'_generate',new=generate):
