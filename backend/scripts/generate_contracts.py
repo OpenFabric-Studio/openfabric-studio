@@ -27,6 +27,7 @@ from app.audiobook_review_contracts import AUDIOBOOK_REVIEW_CLIENT_MODELS
 from app.openrouter_contracts import OPENROUTER_CLIENT_MODELS
 from app.cloud_music_contracts import CLOUD_MUSIC_CLIENT_MODELS
 from app.local_music_contracts import LOCAL_MUSIC_CLIENT_MODELS
+from app.ace_music_contracts import ACE_MUSIC_CLIENT_MODELS
 from app.music_lora_contracts import MUSIC_LORA_CLIENT_MODELS
 from app.stable_lora_contracts import STABLE_LORA_CLIENT_MODELS
 from app.music_training_contracts import MUSIC_TRAINING_CLIENT_MODELS
@@ -85,6 +86,7 @@ ALL_MODELS.extend(MUSIC_CONDITIONING_CLIENT_MODELS)
 ALL_MODELS.extend(SONG_FROM_BEAT_CLIENT_MODELS)
 ALL_MODELS.extend(READING_MEDIA_CLIENT_MODELS)
 ALL_MODELS.extend(LOCAL_MUSIC_CLIENT_MODELS)
+ALL_MODELS.extend(ACE_MUSIC_CLIENT_MODELS)
 ALL_MODELS.extend(MUSIC_LORA_CLIENT_MODELS)
 ALL_MODELS.extend(STABLE_LORA_CLIENT_MODELS)
 ALL_MODELS.extend(MUSIC_TRAINING_CLIENT_MODELS)

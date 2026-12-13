@@ -109,6 +109,8 @@ RVC_DIR = _env_path("OPENFABRIC_RVC_DIR", engine_default('rvc', str(_REPO_ROOT /
 
 # Optional music engines run in their own checkout environments and local caches.
 STABLE_AUDIO3_DIR = _env_path_prefer("OPENFABRIC_STABLE_AUDIO3_DIR", "STABLE_AUDIO3_DIR", default=engine_default('stable-audio-3', str(_REPO_ROOT / 'external/stable-audio-3')))
+# ACE Music V1 Flash: native Rust CLI + isolated Python MLX environment + model weights.
+ACE_MUSIC_DIR = _env_path_prefer("OPENFABRIC_ACE_MUSIC_DIR", "ACE_MUSIC_DIR", default=engine_default('ACE-Music-V1-Flash', str(_REPO_ROOT / 'external/ACE-Music-V1-Flash')))
 
 # MuScriptor (audio -> MIDI) is loaded into YuE2's own audiocpp_server rather
 # than being launched separately, so it gets no MODELS entry - only the spec

@@ -25,7 +25,7 @@ import PaginationBar from '../../components/shared/PaginationBar.vue'
 
 type Engine = MusicQueueEngineSelection['engine']
 const { t } = useI18n()
-const engines: Engine[] = ['ace_step', 'yue2', 'stable_audio3']
+const engines: Engine[] = ['ace_step', 'yue2', 'stable_audio3', 'ace_music']
 const catalog = ref<MusicQueueCatalog | null>(null), snapshot = ref<MusicQueueSnapshot | null>(null)
 const title = ref(''), description = ref(''), lyrics = ref(''), instrumental = ref(false)
 const duration = ref<number | string>(120), bpm = ref<number | string>(''), musicalKey = ref(''), language = ref('')
@@ -64,7 +64,9 @@ function readinessText(model: MusicQueueReadiness | undefined): string {
 }
 function toggleModel(engine: Engine) {
   if (selectionFor(engine)) selections.value = selections.value.filter(selection => selection.engine !== engine)
-  else if (readinessFor(engine)?.ready && !incompatible(engine)) selections.value.push({ engine, variations: 1, variant: 'small-music', precision: 'q8_0', adapter: null, ar_adapter: null, nar_adapter: null })
+  else if (readinessFor(engine)?.ready && !incompatible(engine)) selections.value.push(engine === 'ace_music'
+    ? { engine, variations: 1 }
+    : { engine, variations: 1, variant: 'small-music', precision: 'q8_0', adapter: null, ar_adapter: null, nar_adapter: null })
 }
 function setInstrumental(value: boolean) {
   instrumental.value = value

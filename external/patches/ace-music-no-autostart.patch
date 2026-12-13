@@ -1,0 +1,17 @@
+--- a/src/crates/acemusic/src/service.rs
++++ b/src/crates/acemusic/src/service.rs
+@@ -293,6 +293,14 @@
+         let mut info = self.startup_info()?;
+         let mut child = None;
+         if info.is_none() {
++            // OpenFabric guard: the orchestrator owns the service lifecycle and
++            // starts/supervises `acemusic serve` itself. Refuse to spawn an
++            // unmanaged background daemon in that mode.
++            if std::env::var("OPENFABRIC_ACEMUSIC_NO_AUTOSTART").map(|v| v == "1").unwrap_or(false) {
++                bail!(
++                    "ACE Music service is not running and background autostart is disabled (OPENFABRIC_ACEMUSIC_NO_AUTOSTART=1)"
++                );
++            }
+             let url = Url::parse(&self.host)?;
+             if !matches!(
+                 url.host_str(),

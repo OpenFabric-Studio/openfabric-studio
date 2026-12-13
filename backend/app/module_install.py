@@ -97,6 +97,7 @@ class SourcePin:
 SOURCE_PINS: dict[ModuleId, SourcePin] = {
     # Music source pins are separate from the immutable model artifact manifest.
     'stable_audio3': SourcePin('https://github.com/Stability-AI/stable-audio-3.git', '77e0398c26f7d22d801ec1bb036307e8b231f741', '3.11'),
+    'ace_music': SourcePin('https://github.com/ACE-Music/ACE-Music-V1-Flash.git', 'bcd16f844619e1e64dbceabc0e8018a17cb61d8d', '3.12'),
     'speech': SourcePin('https://github.com/RVC-Boss/GPT-SoVITS.git', '48b1a0169a28582a8984402f82cf438d3bfa6aca', '3.11'),
     'singing': SourcePin('https://github.com/Plachtaa/seed-vc.git', '51383efd921027683c89e5348211d93ff12ac2a8', '3.12'),
     'video': SourcePin('https://github.com/dgrauet/ltx-2-mlx.git', '1724ca673d59f023a8a95efee06e5d36d61c2765', '3.12'),

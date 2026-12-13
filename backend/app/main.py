@@ -48,6 +48,7 @@ from .api.routes_openrouter import router as openrouter_router
 from .api.routes_clip_host import router as clip_host_router
 from .api.routes_cloud_music import router as cloud_music_router
 from .api.routes_local_music import router as local_music_router
+from .api.routes_ace_music import router as ace_music_router
 from .api.routes_music_lora import router as music_lora_router
 from .api.routes_stable_lora import router as stable_lora_router
 from .api.routes_music_training import router as music_training_router
@@ -71,7 +72,7 @@ from .data_root import ensure_layout, place_seed_models
 from .orchestrator.manager import manager
 from . import ace_jobs, audio_exports, audio_versions, audiobooks, audiobook_publish, audiobook_workflows, audiobook_review, ebook_import, midi, module_jobs, native_yue, optional_engines, speech_clone, reference_imports, stems, tagging, video_character_training, video_character_comparison, video_jobs, voice_build, voice_comparisons, yue_jobs, yue_upload
 from .job_lifecycle import await_cleanup
-from . import cloud_music, local_music, stable_lora, music_training, training_captions, music_queue, openrouter_client, speaker_review, reading_media, character_swaps, video_scenes, clip_hosting
+from . import cloud_music, local_music, ace_music_jobs, stable_lora, music_training, training_captions, music_queue, openrouter_client, speaker_review, reading_media, character_swaps, video_scenes, clip_hosting
 from . import music_analysis, music_artifacts, beat_jobs, beat_prompt, replacement_jobs, mashups, regional_datasets, beat_song_mix, song_sources
 from .api.routes_beat_prompt import router as beat_prompt_router
 
@@ -88,6 +89,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         await song_sources.recover()
         await cloud_music.recover()
         await local_music.recover()
+        ace_music_jobs.recover()
         await stable_lora.recover()
         await music_training.recover()
         await training_captions.recover()
@@ -151,7 +153,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                         mashups.shutdown(),
                         beat_song_mix.shutdown(),
                         regional_datasets.shutdown(),
-                        cloud_music.shutdown(), local_music.shutdown(), stable_lora.shutdown(), music_training.shutdown(), training_captions.shutdown(), openrouter_client.shutdown(), voice_build.shutdown(), audio_exports.shutdown_exports(), voice_comparisons.shutdown(), video_jobs.shutdown(), character_swaps.shutdown(), video_scenes.shutdown(),
+                        cloud_music.shutdown(), local_music.shutdown(), ace_music_jobs.shutdown(), stable_lora.shutdown(), music_training.shutdown(), training_captions.shutdown(), openrouter_client.shutdown(), voice_build.shutdown(), audio_exports.shutdown_exports(), voice_comparisons.shutdown(), video_jobs.shutdown(), character_swaps.shutdown(), video_scenes.shutdown(),
                         stems.shutdown(), midi.shutdown(), tagging.shutdown(), reference_imports.shutdown(),
                         audiobooks.shutdown(), audiobook_workflows.shutdown(), audiobook_review.shutdown(), speaker_review.shutdown(), reading_media.shutdown(), ebook_import.shutdown(), module_jobs.shutdown(), speech_clone.shutdown(),
                         optional_engines.shutdown(), video_character_training.shutdown(), video_character_comparison.shutdown(), yue_upload.shutdown(), return_exceptions=True,
@@ -194,6 +196,7 @@ app.include_router(beat_prompt_router)
 app.include_router(clip_host_router)
 app.include_router(cloud_music_router)
 app.include_router(local_music_router)
+app.include_router(ace_music_router)
 app.include_router(music_lora_router)
 app.include_router(stable_lora_router)
 app.include_router(music_training_router)

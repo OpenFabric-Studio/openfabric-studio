@@ -21,6 +21,11 @@ def source_path(sample: MusicLoraSource, *, prefix: Literal['stable_lora', 'musi
             raise MusicLoraError(prefix + '_dataset_changed', 409) from error
     if sample.track_id is not None:
         row = db.get_track(sample.track_id)
+        if row is not None and row['model'] == 'ace_music':
+            # The ACE Music v1 Flash community license forbids using its outputs
+            # to improve unrelated AI models, so generated tracks cannot seed
+            # LoRA/dataset training.
+            raise MusicLoraError(prefix + '_track_license_restricted', 422)
         value: object = row['audio_path'] if row is not None else None
         if not isinstance(value, str):
             raise MusicLoraError(prefix + '_track_not_found', 404)

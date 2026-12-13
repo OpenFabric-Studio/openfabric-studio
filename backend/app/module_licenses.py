@@ -40,6 +40,9 @@ _SHEET_REPOSITORY = 'audio-cpp/SheetSage2-GGUF'
 _SHEET_REVISION = '4e88814450385334524e50df43724af583f74206'
 _MUSCRIPTOR_REPOSITORY = 'audio-cpp/audio.cpp-gguf'
 _MUSCRIPTOR_REVISION = 'f861648c0c1f4da9f18e9a0ce5e217b0679bb2f5'
+_ACE_MUSIC_REPOSITORY = 'ACE-Music/ACE-Music-V1-Flash'
+_ACE_MUSIC_REVISION = '24af681c6be59f85cca8213a898de2e0b854ea04'
+_ACE_MUSIC_SOURCE_COMMIT = 'bcd16f844619e1e64dbceabc0e8018a17cb61d8d'
 
 _MUSIC_IDENTITIES: dict[str, tuple[ModuleComponentIdentity, ...]] = {
     'ace-step-1.5': (
@@ -133,6 +136,12 @@ _MUSIC_EVIDENCE: dict[str, tuple[ModuleLicenseEvidence, ...]] = {
     'muscriptor_small_f32': (_observed(
         'https://huggingface.co/audio-cpp/audio.cpp-gguf/raw/' + _MUSCRIPTOR_REVISION + '/README.md',
         _MUSCRIPTOR_REVISION, 'c8fe64b5fb80d143caf54e1638a94b017feadb390d8cba49d99af8e08d86b9a2'),),
+    'ace-music-code': (_observed(
+        'https://huggingface.co/ACE-Music/ACE-Music-V1-Flash/raw/' + _ACE_MUSIC_REVISION + '/LICENSE-APACHE-2.0.txt',
+        _ACE_MUSIC_REVISION, 'cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30', kind='license_file'),),
+    'ace-music-v1-flash-weights': (_observed(
+        'https://huggingface.co/ACE-Music/ACE-Music-V1-Flash/raw/' + _ACE_MUSIC_REVISION + '/LICENSE',
+        _ACE_MUSIC_REVISION, 'a1a67b8bb86ac2b13a203a5029acf119c79b72f6e7c8715d848d5fe1316a4f16', kind='publisher_terms'),),
 }
 
 
@@ -217,6 +226,21 @@ _DECLARATIONS: dict[ModuleId, tuple[ModuleLicenseDeclaration, ...]] = {
             'Exact converter table declares noncommercial terms for this package; the repository-wide other tag is not its license. Official MuScriptor raw model card was unavailable in this review (HTTP 401); source-rights conditions remain a separate review.',
             reviewed_at=MUSIC_REVIEWED_AT, restriction='noncommercial'),
         _unknown('native-source-rights', 'Native music source data and compositions', 'source_data', 'Model labels do not clear source training data, compositions, references or artist permissions.'),
+    ),
+    'ace_music': (
+        _declared('ace-music-code', 'ACE Music V1 Flash source', 'code', 'Apache-2.0',
+            'https://github.com/ACE-Music/ACE-Music-V1-Flash/blob/bcd16f844619e1e64dbceabc0e8018a17cb61d8d/LICENSE-APACHE-2.0.txt',
+            'Pinned publisher code license. Installed dependencies retain their own terms.', reviewed_at=MUSIC_REVIEWED_AT,
+            restriction='unrestricted_declared', redistribution='declared_allowed', copyleft='none_declared'),
+        _declared('ace-music-v1-flash-weights', 'ACE Music V1 Flash model weights', 'model',
+            'ACE Music v1 Flash Community License',
+            'https://huggingface.co/ACE-Music/ACE-Music-V1-Flash/blob/24af681c6be59f85cca8213a898de2e0b854ea04/LICENSE',
+            'Conditional commercial use with $500K revenue threshold. Outputs may not be used to improve unrelated AI models. Read the exact agreement; source Apache-2.0 does not clear these weights.',
+            reviewed_at=MUSIC_REVIEWED_AT, restriction='conditional'),
+        _unknown('ace-music-local-weights', 'Local weight replacements and auxiliary models', 'auxiliary',
+            'The app does not certify the terms or origin of local replacement checkpoints, text encoders or third-party adapters.'),
+        _unknown('ace-music-source-rights', 'ACE Music source recordings, compositions and references', 'source_data',
+            'Permissive code and weight declarations and publisher data claims do not establish recording, composition, performer consent or output release rights.', reviewed_at=MUSIC_REVIEWED_AT),
     ),
     'speech': (
         _declared('gpt-sovits-code', 'GPT-SoVITS source', 'code', 'MIT', 'https://github.com/RVC-Boss/GPT-SoVITS/blob/48b1a0169a28582a8984402f82cf438d3bfa6aca/LICENSE'),

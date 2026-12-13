@@ -23,6 +23,7 @@ import { mashupsEnglish } from './mashups'
 import { beatSongMixesEnglish } from './beatSongMixes'
 import { regionalDatasetsEnglish } from './regionalDatasets'
 import { localMusicEn } from './localMusic'
+import { aceMusicEn } from './aceMusic'
 import { musicLoraEn } from './musicLora'
 import { loraRecoveryEn } from './loraRecovery'
 import { loraExportEn } from './loraExport'
@@ -85,6 +86,7 @@ export default {
   beatSongMixes: beatSongMixesEnglish,
   regionalDatasets: regionalDatasetsEnglish,
   localMusic: localMusicEn,
+  aceMusic: aceMusicEn,
   musicLora: musicLoraEn,
   loraRecovery: loraRecoveryEn,
   loraExport: loraExportEn,

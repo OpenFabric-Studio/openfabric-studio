@@ -329,7 +329,7 @@ class MusicQueueReadinessTests(unittest.IsolatedAsyncioTestCase):
             with patch.object(music_queue_plan.manager, 'switch_to', new=AsyncMock()) as switch:
                 result = await music_queue_plan.catalog(environment)
             switch.assert_not_awaited()
-        self.assertEqual([item.engine for item in result.engines], ['ace_step', 'yue2', 'stable_audio3'])
+        self.assertEqual([item.engine for item in result.engines], ['ace_step', 'yue2', 'stable_audio3', 'ace_music'])
         self.assertTrue(all(not item.ready for item in result.engines))
         self.assertTrue(all(not item.installed for item in result.engines))
 

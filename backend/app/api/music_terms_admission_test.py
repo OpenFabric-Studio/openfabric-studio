@@ -10,7 +10,7 @@ import httpx
 
 from app import music_queue_plan, music_queue_store, music_terms
 from app.api import (
-    routes_ace_jobs, routes_local_music, routes_midi, routes_modules, routes_music_queue,
+    routes_ace_jobs, routes_ace_music, routes_local_music, routes_midi, routes_modules, routes_music_queue,
     routes_music_training, routes_proxy, routes_references, routes_stable_lora,
     routes_yue_jobs,
 )
@@ -28,7 +28,7 @@ from app.resource_admission import NativeLease
 class MusicTermsAdmissionTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         application = FastAPI()
-        for router in (routes_ace_jobs.router, routes_local_music.router, routes_midi.router, routes_modules.router,
+        for router in (routes_ace_jobs.router, routes_ace_music.router, routes_local_music.router, routes_midi.router, routes_modules.router,
                        routes_music_queue.router, routes_music_training.router, routes_proxy.router,
                        routes_references.router, routes_stable_lora.router, routes_yue_jobs.router):
             application.include_router(router)
@@ -43,6 +43,7 @@ class MusicTermsAdmissionTests(unittest.IsolatedAsyncioTestCase):
         training = {'engine': 'yue2', 'name': 'Test', 'samples': [sample]}
         cases: list[tuple[str, dict[str, object], str, str, str]] = [
             ('/api/yue-jobs', {'lyrics': 'Verse', 'seed': 1, 'options': {'style': 'Jazz'}}, 'app.yue_jobs.submit', 'yue2', 'generation'),
+            ('/api/ace-music/jobs', {'engine': 'ace_music', 'prompt': 'Jazz'}, 'app.ace_music_jobs.submit', 'ace_music', 'generation'),
             ('/api/local-music/jobs', {'engine': 'stable_audio3', 'prompt': 'Jazz', 'duration_seconds': 10}, 'app.local_music.submit', 'stable_audio3', 'generation'),
             ('/api/music-lora/stable-training/jobs', {'name': 'Test', 'samples': [sample]}, 'app.stable_lora.submit', 'stable_audio3', 'training'),
             ('/api/music-lora/training/jobs', training, 'app.music_training.submit', 'yue2', 'training'),
