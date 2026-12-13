@@ -102,10 +102,10 @@ def _weights_ready(environment: ModuleEnvironment, selection: MusicQueueEngineSe
             'sidecars/yue2-model-config.json', 'sidecars/yue2-generation-config.json',
             'sidecars/yue2-qwen.tiktoken', 'sidecars/yue2-vae-config.json')))
     if selection.engine == 'ace_music':
-        models = environment.paths['ace_music'] / 'models'
-        return _present((models / 'lm-mlx-4bit' / 'model.safetensors',
-            models / 'dit' / 'weights.safetensors', models / 'decoder' / 'weights.safetensors',
-            models / 'drafter' / 'model.safetensors'))
+        # One shared readiness verifier: receipt identity with forced strict
+        # rehash on mismatch. Preview never loads weights or starts services.
+        from . import module_ace_music
+        return module_ace_music.weights_ready(environment)
     return _present(local_music_runtime.weight_paths(environment, selection.engine, selection.variant))
 
 

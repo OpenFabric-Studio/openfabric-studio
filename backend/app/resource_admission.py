@@ -18,7 +18,7 @@ _native_models: dict[str, int] = {}
 class ResourceBusyError(Exception):
     """An incompatible local worker already owns resources."""
 
-    def __init__(self, code: Literal['video_work_busy', 'native_model_busy', 'module_setup_busy', 'music_queue_busy']) -> None:
+    def __init__(self, code: Literal['video_work_busy', 'native_model_busy', 'module_setup_busy', 'music_queue_busy', 'ace_music_quarantine']) -> None:
         self.code = code
         super().__init__(code)
 
@@ -40,6 +40,20 @@ def require_setup_idle() -> None:
 
 def native_work_inflight() -> bool:
     return _native_inflight > 0
+
+
+def require_accelerator_available(*, engine: str = '') -> None:
+    """Reject accelerator work while ACE Music quarantine is unresolved.
+
+    An unresolved quarantine means an owned native worker may still be
+    executing outside any lock. ACE Music's own machinery is exempt; verified
+    recovery clears the quarantine and reopens admission.
+    """
+    if engine == 'ace_music':
+        return
+    from .ace_music_jobs import quarantine_active
+    if quarantine_active():
+        raise ResourceBusyError('ace_music_quarantine')
 
 
 class NativeLease:
@@ -93,12 +107,13 @@ async def reserve_native(video_busy: Callable[[], bool], *, model_id: str | None
         from .audiobook_workflows import work_busy as audiobook_workflows_busy
         from .video_character_comparison import work_busy as character_comparison_busy
         from .local_music import work_busy as local_music_busy
+        from .ace_music_jobs import work_busy as ace_music_busy
         from .stable_lora import work_busy as stable_lora_busy
         from .music_training import work_busy as music_training_busy
         from .training_captions import work_busy as captions_busy
         if captions_busy():
             raise ResourceBusyError("native_model_busy")
-        if local_music_busy() or stable_lora_busy() or music_training_busy() or video_busy() or optional_busy() or character_training_busy() or character_comparison_busy() or asr_busy() or speaker_busy() or audiobook_workflows_busy():
+        if local_music_busy() or ace_music_busy() or stable_lora_busy() or music_training_busy() or video_busy() or optional_busy() or character_training_busy() or character_comparison_busy() or asr_busy() or speaker_busy() or audiobook_workflows_busy():
             raise ResourceBusyError("video_work_busy")
         if exclusive and model_id is not None and _native_models.get(model_id, 0):
             raise ResourceBusyError('native_model_busy')

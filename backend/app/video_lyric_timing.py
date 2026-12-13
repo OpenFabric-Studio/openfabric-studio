@@ -135,6 +135,8 @@ async def time_lyrics(project_id: str, body: VideoRevisionRequest) -> VideoProje
     if not audio.is_file():
         raise VideoProjectError("track_missing")
     from .stems import gpu_lock
+    from .resource_admission import require_accelerator_available
+    require_accelerator_available()
     async with gpu_lock:
         words = await transcribe_words(audio, timeout=min(900, max(60, project.duration_sec * 3)))
     try:

@@ -76,7 +76,7 @@ async def create_job(body: ModuleInstallRequest) -> ModuleInstallJob:
                 require_usage(body.music_training_engine, 'training')
             else:
                 for feature in body.features:
-                    if feature == 'ace_step' or feature == 'yue2' or feature == 'stable_audio3':
+                    if feature in ('ace_step', 'yue2', 'stable_audio3', 'ace_music'):
                         require_usage(feature, 'setup')
         return await service().create(body)
 

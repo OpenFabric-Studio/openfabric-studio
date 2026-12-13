@@ -1,0 +1,70 @@
+diff --git a/acemusic/engine.py b/acemusic/engine.py
+index 9b47efc..3587b04 100644
+--- a/acemusic/engine.py
++++ b/acemusic/engine.py
+@@ -746,6 +746,35 @@ class Executor:
+             self.pipeline.close()
+ 
+ 
++def _write_ownership_receipt(path: Path, token: str, supervisor_pid: int) -> None:
++    """OpenFabric local patch: bounded executor ownership receipt.
++
++    Records this executor's process identity in a private, bounded JSON receipt
++    before any inference is admitted, so the service owner can prove the
++    dedicated process group exited. Writes nothing when the receipt is not
++    requested. Never changes upstream shutdown or parent-watcher behavior.
++    """
++    record = {
++        "pid": os.getpid(),
++        "pgid": os.getpgid(0),
++        "supervisor_pid": supervisor_pid,
++        "token": token,
++    }
++    payload = json.dumps(record, separators=(",", ":")).encode("utf-8")
++    if len(payload) > 512:  # bounded: refuse an oversized receipt
++        return
++    path.parent.mkdir(parents=True, exist_ok=True)
++    temporary = path.with_name(f"{path.name}.tmp.{os.getpid()}")
++    try:
++        with open(temporary, "wb") as handle:
++            handle.write(payload)
++            handle.flush()
++            os.fsync(handle.fileno())
++        os.replace(temporary, path)
++    finally:
++        temporary.unlink(missing_ok=True)
++
++
+ def main():
+     parser = argparse.ArgumentParser(description=__doc__)
+     add_model_arguments(parser)
+@@ -807,6 +836,14 @@ def main():
+     if os.name != "nt" and os.getppid() != parent:
+         raise RuntimeError("Rust supervisor exited before executor startup")
+ 
++    # OpenFabric local patch: publish our ownership receipt before inference
++    # is admitted. Both variables are set only by the OpenFabric service
++    # environment; upstream deployments never see them.
++    ownership_receipt = os.environ.get("ACEMUSIC_OWNERSHIP_RECEIPT")
++    ownership_token = os.environ.get("ACEMUSIC_OWNERSHIP_TOKEN")
++    if ownership_receipt and ownership_token:
++        _write_ownership_receipt(Path(ownership_receipt), ownership_token, parent)
++
+     def watch_parent():
+         while os.getppid() == parent:
+             time.sleep(0.25)
+@@ -872,6 +909,14 @@ def main():
+                 computation.request_cancel()
+         slow.shutdown(wait=True)
+         executor.close()
++        # OpenFabric local patch: withdraw the ownership receipt on clean exit.
++        # A signal kill leaves the receipt stale; the owner verifies group exit
++        # through process accounting instead.
++        if ownership_receipt and ownership_token:
++            try:
++                Path(ownership_receipt).unlink(missing_ok=True)
++            except OSError:
++                pass
+ 
+ 
+ if __name__ == "__main__":

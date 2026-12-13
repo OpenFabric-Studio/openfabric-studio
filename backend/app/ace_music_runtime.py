@@ -6,25 +6,33 @@ verifies cleanup, and parses the typed JSON result.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
+import re
 import secrets
+import stat
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
+from urllib.parse import urlsplit
 
-from pydantic import ValidationError
+from pydantic import ConfigDict, Field, ValidationError
 
 from .ace_music_contracts import (
     AceMusicError,
     AceMusicRequest,
+    AceMusicRuntimeSettings,
+    AceMusicServiceAnnouncement,
     AceMusicUpstreamResult,
     AceMusicUpstreamStatus,
 )
+from .contracts import Contract
 from .module_catalog import ModuleEnvironment, configured_environment, engine_python, supported
 from .module_evidence import environment_verified
+from .video_process import WorkerIdentity
 
 logger = logging.getLogger(__name__)
 
@@ -40,9 +48,18 @@ RUNTIME_BITS = '4'
 RUNTIME_CONCURRENCY = 1
 STARTUP_TIMEOUT_SECONDS = 600.0
 GENERATION_DEADLINE_SECONDS = 7200.0
+# Bounded cleanup fallback for verified worker termination and log drain.
+CLEANUP_TIMEOUT_SECONDS = 600.0
+# One consistent job deadline: bounded startup + generation + cleanup. Queue
+# waits derive from this so a queue timeout can never race a job that is
+# still legitimately starting or generating.
+JOB_DEADLINE_SECONDS = STARTUP_TIMEOUT_SECONDS + GENERATION_DEADLINE_SECONDS + CLEANUP_TIMEOUT_SECONDS
 GRACEFUL_SHUTDOWN_SECONDS = 60.0
 JSON_MAX_BYTES = 256 * 1024
 LOG_MAX_BYTES = 1024 * 1024
+# The private port-0 announcement is tiny; anything larger is not it.
+ANNOUNCEMENT_MAX_BYTES = 16 * 1024
+ANNOUNCEMENT_PATH = Path('acemusic') / 'service.json'
 
 
 @dataclass(frozen=True)
@@ -63,6 +80,64 @@ class AceMusicRuntimePaths:
         return self.engine_root / 'target' / 'release' / 'acemusic'
 
 
+class AceMusicExecutorProof(Contract):
+    """Ownership proof for the nested upstream model executor (T03.2).
+
+    The Rust service spawns the Python model executor in its own Unix process
+    group; this record binds that group to the job so recovery can prove the
+    group exited instead of guessing from a possibly reused PID. The receipt
+    the patched executor writes also names ``supervisor_pid``, the Rust
+    service process that owns the executor's parent-watcher relationship.
+    """
+    model_config = ConfigDict(extra='forbid', allow_inf_nan=False)
+    pid: int = Field(ge=1, strict=True)
+    pgid: int = Field(ge=1, strict=True)
+    supervisor_pid: int = Field(ge=1, strict=True)
+    token: str = Field(pattern=r'^[0-9a-f]{32}$')
+
+
+class AceMusicWorkerEnvelope(Contract):
+    """Versioned per-job worker ownership record in ``ace_music_jobs.worker_json``.
+
+    Each role keeps its own nullable :class:`WorkerIdentity` and its own fixed
+    job-relative receipt file. A ``Process`` object is never serialized. Rows
+    written by older code carry a bare :class:`WorkerIdentity`; recovery reads
+    those as legacy data and proves roles through the receipt files.
+    """
+    model_config = ConfigDict(extra='forbid', allow_inf_nan=False)
+    version: Literal[2] = 2
+    service: WorkerIdentity | None = None
+    client: WorkerIdentity | None = None
+    control: WorkerIdentity | None = None
+    executor: AceMusicExecutorProof | None = None
+
+
+class AceMusicPublicationEvidence(Contract):
+    """Durable publication intent and evidence in ``ace_music_jobs.publication_json``.
+
+    Written only after the exact upstream output passed full validation and
+    before the final file is published or the track is attached. Recovery
+    reconciles publication from this record plus the durable checksum column;
+    a random existing WAV is never proof of completed generation.
+    """
+    model_config = ConfigDict(extra='forbid', allow_inf_nan=False)
+    version: Literal[1] = 1
+    validated: bool = False
+    engine_verified: bool = False
+    published: bool = False
+    attached_track_id: int | None = Field(default=None, ge=1, strict=True)
+    song_id: str = Field(default='', pattern=r'^([0-9a-f]{32})?$')
+    title: str = Field(default='', max_length=500)
+    sha256: str = Field(default='', pattern=r'^([0-9a-f]{64})?$')
+    duration_seconds: float | None = Field(default=None, gt=0, le=600.25)
+    seed: int | None = Field(default=None, ge=0, le=2147483647, strict=True)
+    source_commit: str = Field(default='', max_length=40)
+    model_revision: str = Field(default='', max_length=40)
+    runtime_backend: str = Field(default='', max_length=40)
+    runtime_lm_backend: str = Field(default='', max_length=40)
+    runtime_bits: int | None = Field(default=None, ge=1, le=64, strict=True)
+
+
 @dataclass
 class AceMusicJobScratch:
     """Private per-job working directory with isolated XDG paths."""
@@ -80,6 +155,20 @@ class AceMusicJobScratch:
         parent = base or Path(tempfile.gettempdir())
         token = secrets.token_hex(16)
         root = Path(tempfile.mkdtemp(prefix=f'ace-music-{token}-', dir=str(parent)))
+        return cls._create_at(root, token)
+
+    @classmethod
+    def create_under(cls, root: Path) -> AceMusicJobScratch:
+        """Create the private scratch at a deterministic backend-chosen path.
+
+        The caller owns confinement of ``root``; subdirectories are created
+        with owner-only permissions. Cleanup removes only this scratch tree,
+        never the surrounding job directory that holds ownership receipts.
+        """
+        return cls._create_at(root, secrets.token_hex(16))
+
+    @classmethod
+    def _create_at(cls, root: Path, token: str) -> AceMusicJobScratch:
         scratch = cls(
             root=root,
             config_dir=root / 'config',
@@ -90,8 +179,11 @@ class AceMusicJobScratch:
             pending_wav=root / 'output.wav',
             ownership_token=token,
         )
-        for directory in (scratch.config_dir, scratch.data_dir, scratch.cache_dir, scratch.upstream_out_dir):
+        for directory in (scratch.root, scratch.config_dir, scratch.data_dir,
+                          scratch.cache_dir, scratch.upstream_out_dir):
             directory.mkdir(parents=True, exist_ok=True)
+            # mkdir's mode is masked by umask; enforce owner-only explicitly.
+            directory.chmod(0o700)
         return scratch
 
     def cleanup(self) -> None:
@@ -137,42 +229,42 @@ def engine_status(environment: ModuleEnvironment | None = None) -> tuple[bool, b
     binary = engine_root / 'target' / 'release' / 'acemusic'
     if not binary.is_file():
         return True, False, 'Native CLI not built. Run setup to compile the Rust binary.'
-    models_dir = engine_root / 'models'
-    weights_ready = _weights_present(models_dir)
+    from . import module_ace_music
+    weights_ready = module_ace_music.weights_ready(env)
     if not weights_ready:
-        return True, True, 'Engine installed. Model weights are missing; run setup with downloads.'
+        return True, True, 'Engine installed. Model weights are missing or unverified; run setup with downloads.'
     return True, True, 'Engine and weights ready. Audio quality requires an actual generation.'
 
 
-def _weights_present(models_dir: Path) -> bool:
-    """Check that the required model directories exist with non-empty weight files."""
-    required = [
-        models_dir / 'lm-mlx-4bit' / 'model.safetensors',
-        models_dir / 'dit' / 'weights.safetensors',
-        models_dir / 'decoder' / 'weights.safetensors',
-        models_dir / 'drafter' / 'model.safetensors',
-    ]
-    try:
-        return all(p.is_file() and p.stat().st_size > 0 for p in required)
-    except OSError:
-        return False
+def build_stop_command(paths: AceMusicRuntimePaths) -> list[str]:
+    """Argv for the pinned ``acemusic service stop`` command.
+
+    Upstream never autostarts an absent service for this command, and it waits
+    (bounded internally at 45 s) for the engine shutdown path to finish. It is
+    only ever sent with ``ACEMUSIC_HOST`` pinned to this job's private service.
+    """
+    return [str(paths.binary), 'service', 'stop', '--json', '--quiet']
 
 
 def build_serve_command(
     paths: AceMusicRuntimePaths,
-    port: int,
     scratch: AceMusicJobScratch,
 ) -> list[str]:
-    """Construct the argv for the foreground service."""
+    """Construct the argv for the foreground service.
+
+    ``--port 0`` lets the OS pick a free loopback port; the actual address is
+    announced privately (``read_service_announcement``) instead of being
+    guessed by binding and releasing a socket.
+    """
+    # Upstream service_options() defines no --concurrency; it belongs to `run` only.
     return [
         str(paths.binary), 'serve',
-        '--port', str(port),
+        '--port', '0',
         '--models', str(paths.models_dir),
         '--out', str(scratch.upstream_out_dir),
         '--backend', RUNTIME_BACKEND,
         '--lm-backend', RUNTIME_LM_BACKEND,
         '--bits', RUNTIME_BITS,
-        '--concurrency', str(RUNTIME_CONCURRENCY),
     ]
 
 
@@ -181,7 +273,6 @@ def build_run_command(
     scratch: AceMusicJobScratch,
     request: AceMusicRequest,
     resolved_seed: int,
-    port: int,
     output: Path,
 ) -> list[str]:
     """Construct the argv for the generation client.
@@ -207,9 +298,23 @@ def build_run_command(
 def build_service_env(
     paths: AceMusicRuntimePaths,
     scratch: AceMusicJobScratch,
-    port: int,
+    job_id: str,
+    executor_receipt: Path,
 ) -> dict[str, str]:
-    """Construct the isolated environment for the service/client processes."""
+    """Construct the isolated environment for the service launch.
+
+    ``job_id`` doubles as the executor ownership token: it is a 32-hex string
+    already persisted with the job. ``executor_receipt`` is the confined
+    job-relative path where the patched executor records its process-group
+    identity before inference is admitted. The Rust service inherits this
+    environment and passes it to the Python executor.
+
+    ``ACEMUSIC_HOST`` is deliberately absent: the service picks its port with
+    ``--port 0`` and announces it privately. Client/control commands receive
+    the verified announced address through ``build_command_env``.
+    """
+    if re.fullmatch(r'[0-9a-f]{32}', job_id) is None:
+        raise ValueError('invalid_job_token')
     env = os.environ.copy()
     # Clear inherited ACEMUSIC_* settings, then set reviewed values.
     for key in list(env.keys()):
@@ -226,8 +331,10 @@ def build_service_env(
 
     env.update({
         'ACEMUSIC_PYTHON': str(paths.venv_python),
-        'ACEMUSIC_HOST': f'http://127.0.0.1:{port}',
         'ACEMUSIC_RUNTIME_DIR': str(scratch.root),
+        # OpenFabric ownership proof for the nested model executor (T03.2).
+        'ACEMUSIC_OWNERSHIP_RECEIPT': str(executor_receipt),
+        'ACEMUSIC_OWNERSHIP_TOKEN': job_id,
         'OPENFABRIC_ACEMUSIC_NO_AUTOSTART': '1',
         'XDG_CONFIG_HOME': str(scratch.config_dir),
         'XDG_DATA_HOME': str(scratch.data_dir),
@@ -240,6 +347,111 @@ def build_service_env(
     return env
 
 
+def build_command_env(env: dict[str, str], host: str) -> dict[str, str]:
+    """Derive a client/control environment pinned to a verified announced host.
+
+    The address comes only from a validated announcement of the owned service;
+    arbitrary discovered listeners are never adopted.
+    """
+    command_env = dict(env)
+    command_env['ACEMUSIC_HOST'] = host
+    return command_env
+
+
+def parse_service_announcement(raw: bytes) -> AceMusicServiceAnnouncement:
+    """Validate the private port-0 announcement boundary.
+
+    The URL must be a bare loopback HTTP origin (no credentials, query,
+    fragment, or extra path) whose port matches the announced ``port``.
+    Anything else raises ``ace_music_start_failed``.
+    """
+    if len(raw) > ANNOUNCEMENT_MAX_BYTES:
+        raise AceMusicError('ace_music_start_failed', 502)
+    try:
+        data = json.loads(raw)
+    except (json.JSONDecodeError, UnicodeDecodeError) as error:
+        raise AceMusicError('ace_music_start_failed', 502) from error
+    try:
+        announcement = AceMusicServiceAnnouncement.model_validate(data)
+    except ValidationError as error:
+        raise AceMusicError('ace_music_start_failed', 502) from error
+    try:
+        parts = urlsplit(announcement.url)
+        port = parts.port
+    except ValueError as error:
+        raise AceMusicError('ace_music_start_failed', 502) from error
+    if (parts.scheme != 'http' or parts.hostname != '127.0.0.1'
+            or parts.username or parts.password
+            or parts.query or parts.fragment
+            or parts.path not in ('', '/') or port != announcement.port):
+        raise AceMusicError('ace_music_start_failed', 502)
+    return announcement
+
+
+def read_service_announcement(config_dir: Path) -> AceMusicServiceAnnouncement | None:
+    """Read the bounded private announcement file, if it exists.
+
+    Returns ``None`` only when the file is absent (the service has not
+    announced yet). A symlink, oversized file, irregular file, or malformed
+    content fails closed.
+    """
+    path = config_dir / ANNOUNCEMENT_PATH
+    if path.is_symlink():
+        raise AceMusicError('ace_music_worker_unverified', 503)
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        raise AceMusicError('ace_music_start_failed', 502) from error
+    if not stat.S_ISREG(info.st_mode):
+        raise AceMusicError('ace_music_worker_unverified', 503)
+    if info.st_size > ANNOUNCEMENT_MAX_BYTES:
+        raise AceMusicError('ace_music_start_failed', 502)
+    try:
+        raw = path.read_bytes()
+    except OSError as error:
+        raise AceMusicError('ace_music_start_failed', 502) from error
+    return parse_service_announcement(raw)
+
+
+def validated_runtime_settings() -> AceMusicRuntimeSettings:
+    """The runtime settings OpenFabric requires a ready service to report."""
+    return AceMusicRuntimeSettings(
+        backend=RUNTIME_BACKEND,
+        language_model=RUNTIME_LM_BACKEND,
+        audio=RUNTIME_BACKEND,
+        precision=int(RUNTIME_BITS),
+    )
+
+
+def classify_readiness(
+    status: AceMusicUpstreamStatus,
+    announced: AceMusicServiceAnnouncement,
+) -> Literal['ready', 'warming']:
+    """Classify a validated ``ps`` probe; fail closed on wrong ownership or backend.
+
+    ``ace_music_worker_unverified`` means the answer came from something that
+    is not the owned private service (host mismatch, busy with unexpected
+    work). ``ace_music_runtime_unsupported`` means the service runs but with
+    backend/precision settings OpenFabric does not accept.
+    """
+    if not status.running:
+        raise AceMusicError('ace_music_start_failed', 502)
+    if status.host != announced.url:
+        raise AceMusicError('ace_music_worker_unverified', 503)
+    if status.generating:
+        raise AceMusicError('ace_music_worker_unverified', 503)
+    if status.readiness != 'ready':
+        if status.readiness in ('warming', 'cold', 'loading', None):
+            return 'warming'
+        raise AceMusicError('ace_music_start_failed', 502)
+    if (status.language_model != RUNTIME_LM_BACKEND or status.audio != RUNTIME_BACKEND
+            or status.precision != int(RUNTIME_BITS)):
+        raise AceMusicError('ace_music_runtime_unsupported', 502)
+    return 'ready'
+
+
 def write_lyrics_file(scratch: AceMusicJobScratch, lyrics: str) -> None:
     """Write the lyrics file atomically. Always creates the file, even if empty."""
     temp_path = scratch.lyrics_file.with_suffix('.tmp')
@@ -247,8 +459,72 @@ def write_lyrics_file(scratch: AceMusicJobScratch, lyrics: str) -> None:
     temp_path.replace(scratch.lyrics_file)
 
 
+def parse_executor_receipt(
+    raw: bytes,
+    expected_token: str,
+    service_pid: int | None,
+) -> AceMusicExecutorProof:
+    """Validate a nested-executor ownership receipt against this job.
+
+    The receipt must carry this job's token. When the verified Rust service
+    pid is known it must also be the recorded supervisor; pass ``None`` only
+    for the post-service cleanup fallback, where the job-bound token alone
+    identifies the receipt as ours. Any mismatch means ownership cannot be
+    proven.
+    """
+    try:
+        proof = AceMusicExecutorProof.model_validate_json(raw)
+    except (ValidationError, ValueError) as error:
+        raise AceMusicError('ace_music_worker_unverified', 503) from error
+    if proof.token != expected_token:
+        raise AceMusicError('ace_music_worker_unverified', 503)
+    if service_pid is not None and proof.supervisor_pid != service_pid:
+        raise AceMusicError('ace_music_worker_unverified', 503)
+    return proof
+
+
+async def drain_bounded_log(stream: asyncio.StreamReader | None, path: Path, cap_bytes: int) -> None:
+    """Continuously drain one pipe into a capped local diagnostic log.
+
+    After the cap is reached the excess is discarded while the pipe keeps
+    draining, so a chatty writer can never block an owned process. Technical
+    logs stay on local disk and are never exposed through the API.
+    """
+    if stream is None:
+        return
+    written = 0
+    handle = None
+    try:
+        while True:
+            chunk = await stream.read(65536)
+            if not chunk:
+                break
+            if written >= cap_bytes:
+                continue  # discard the excess while still draining
+            if handle is None:
+                try:
+                    handle = path.open('ab')
+                except OSError:
+                    logger.warning('ACE Music diagnostic log %s is not writable', path)
+                    return
+            try:
+                handle.write(chunk[:cap_bytes - written])
+            except OSError:
+                logger.warning('ACE Music diagnostic log %s became unwritable', path)
+                return
+            written += len(chunk[:cap_bytes - written])
+    finally:
+        if handle is not None:
+            handle.close()
+
+
 def parse_upstream_result(raw: bytes, expected_output: Path, expected_seed: int) -> AceMusicUpstreamResult:
-    """Parse and validate the JSON result from ``acemusic run --json``."""
+    """Parse and validate the JSON result from ``acemusic run --json``.
+
+    The vendor-reported path is never trusted to choose what gets published:
+    it must name the expected confined, regular, non-symlink job output, and
+    the returned seed must equal the stored effective seed.
+    """
     if len(raw) > JSON_MAX_BYTES:
         raise AceMusicError('ace_music_invalid_result', 502)
     try:
@@ -257,30 +533,37 @@ def parse_upstream_result(raw: bytes, expected_output: Path, expected_seed: int)
         raise AceMusicError('ace_music_invalid_result', 502)
     try:
         result = AceMusicUpstreamResult.model_validate(data)
-    except ValidationError:
+    except ValidationError as error:
+        raise AceMusicError('ace_music_invalid_result', 502) from error
+    # The expected job output must exist as a regular non-symlink file.
+    if expected_output.is_symlink() or not expected_output.is_file():
         raise AceMusicError('ace_music_invalid_result', 502)
-    # Verify the output path matches what we expected.
+    # Verify the reported path resolves to the expected confined output.
     reported_path = Path(result.file)
     if reported_path.resolve() != expected_output.resolve():
         raise AceMusicError('ace_music_invalid_result', 502)
-    # Verify the seed matches.
+    # Verify the seed matches the stored effective seed.
     if result.seed != expected_seed:
         raise AceMusicError('ace_music_invalid_result', 502)
     return result
 
 
-def parse_upstream_status(raw: bytes) -> AceMusicUpstreamStatus | None:
-    """Parse the JSON status from ``acemusic ps --json --quiet``. Returns None on failure."""
+def parse_upstream_status(raw: bytes) -> AceMusicUpstreamStatus:
+    """Parse the JSON status from ``acemusic ps --json --quiet``.
+
+    Invalid or oversized responses raise ``ace_music_invalid_status`` so a
+    broken probe is never confused with a legitimate not-running state.
+    """
     if len(raw) > JSON_MAX_BYTES:
-        return None
+        raise AceMusicError('ace_music_invalid_status', 502)
     try:
         data = json.loads(raw)
-    except (json.JSONDecodeError, UnicodeDecodeError):
-        return None
+    except (json.JSONDecodeError, UnicodeDecodeError) as error:
+        raise AceMusicError('ace_music_invalid_status', 502) from error
     try:
         return AceMusicUpstreamStatus.model_validate(data)
-    except ValidationError:
-        return None
+    except ValidationError as error:
+        raise AceMusicError('ace_music_invalid_status', 502) from error
 
 
 def resolve_seed(request: AceMusicRequest) -> int:

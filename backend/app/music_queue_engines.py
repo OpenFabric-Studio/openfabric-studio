@@ -10,7 +10,7 @@ import httpx
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, TypeAdapter
 
-from . import ace_jobs, ace_music_jobs, config, local_music, music_queue_ownership as ownership, native_yue, resource_admission, video_jobs, yue_jobs, song_capabilities, song_from_beat
+from . import ace_jobs, ace_music_jobs, ace_music_runtime, config, local_music, music_queue_ownership as ownership, native_yue, resource_admission, video_jobs, yue_jobs, song_capabilities, song_from_beat
 from .ace_music_contracts import AceMusicError
 from .contracts import JsonObject, SavedTrack
 from .generation_contracts import AceGenerationSettings
@@ -146,7 +146,9 @@ def inspect_child(item: MusicQueueItem) -> EngineResult | None:
         if item.engine == 'ace_music':
             ace_music = ace_music_jobs.get(identifier)
             tracks = [ace_music.track] if ace_music.track is not None else []
-            if identifier in ace_music_jobs._unverified:
+            # Durable quarantine survives restarts; an in-memory set alone is
+            # not proof that cleanup completed.
+            if identifier in ace_music_jobs._unverified or ace_music_jobs.quarantine_active():
                 return EngineResult('blocked', _tracks(item, tracks), 'music_queue_cleanup_failed')
             return _terminal(item, ace_music.status, tracks, ace_music.error_code or '')
         local = local_music.get(identifier)
@@ -341,15 +343,27 @@ class EngineSession:
                 logger.exception('Queue YuE submission could not be proven')
                 raise MusicQueueError('music_queue_submission_interrupted', 503) from error
         elif payload.engine == 'ace_music':
-            if payload.request.seed is not None and payload.request.seed != item.resolved_seed:
+            request = payload.request
+            if request.seed is None:
+                # The queue owns the seed: normalize a model-led plan payload
+                # to the persisted resolved seed. The child never picks a
+                # second random seed.
+                request = request.model_copy(update={'seed': item.resolved_seed})
+                payload = payload.model_copy(update={'request': request})
+            elif request.seed != item.resolved_seed:
                 raise MusicQueueError('music_queue_plan_invalid', 422)
             try:
-                identifier = ace_music_jobs.submit(payload.request).id
+                identifier = (await ace_music_jobs.submit(request)).id
             except AceMusicError as error:
                 raise MusicQueueError(error.code, error.status) from error
             except Exception as error:
                 logger.exception('Queue ACE Music submission could not be proven')
                 raise MusicQueueError('music_queue_submission_interrupted', 503) from error
+            ace_child = ace_music_jobs.get(identifier)
+            if ace_child.effective_seed != item.resolved_seed:
+                # Defensive: the child must run the queue's seed, never its own.
+                await ace_music_jobs.cancel(identifier)
+                raise MusicQueueError('music_queue_plan_invalid', 422)
         else:
             if payload.request.seed != item.resolved_seed:
                 raise MusicQueueError('music_queue_plan_invalid', 422)
@@ -401,7 +415,14 @@ class EngineSession:
     async def wait(self, item: MusicQueueItem) -> EngineResult:
         previous = self._before_yue(item)
         try:
-            result = await self._wait(item, 7200 if item.engine not in _NATIVE else 10800)
+            if item.engine == 'ace_music':
+                # Cover the full bounded job deadline (startup + generation +
+                # cleanup) plus polling margin so the queue never races a job
+                # that is still legitimately starting.
+                timeout = ace_music_runtime.JOB_DEADLINE_SECONDS + 300
+            else:
+                timeout = 7200 if item.engine not in _NATIVE else 10800
+            result = await self._wait(item, timeout)
         except TimeoutError:
             await self.cancel(item)
             timed_out = inspect_child(item)
@@ -429,7 +450,7 @@ class EngineSession:
             elif item.engine == 'yue2':
                 await yue_jobs.cancel(identifier)
             elif item.engine == 'ace_music':
-                ace_music_jobs.cancel(identifier)
+                await ace_music_jobs.cancel(identifier)
             else:
                 await local_music.cancel(identifier)
             result = await self._wait(item, _CANCEL_SECONDS)
@@ -457,7 +478,8 @@ class EngineSession:
             elif item.engine == 'yue2':
                 yue_jobs.recover()
             elif item.engine == 'ace_music':
-                ace_music_jobs.recover()
+                # Targeted recovery of the existing job; never resubmits inference.
+                await ace_music_jobs.recover_job(identifier)
             else:
                 await local_music.recover()
         except (HTTPException, LocalMusicError, AceMusicError) as error:

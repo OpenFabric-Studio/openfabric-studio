@@ -448,6 +448,20 @@ async def verify(context: InstallContext, identifier: ModuleId, *, download_mode
     module = next(item for item in status.modules if item.id == identifier)
     if identifier == 'yue2':
         return await _native_weights(context, context.environment.paths['yue2'], load_manifest(), download_models)
+    if identifier == 'ace_music':
+        from . import module_ace_music
+        target = context.confined(context.environment.paths['ace_music'])
+        if not is_managed('ace_music', context.environment) or not module_ace_music.verify_pinned_source(target):
+            return InstallOutcome('manual', 'The ACE Music installation is external or not at the pinned commit. It is preserved; review it outside the managed installer.')
+        receipt = module_ace_music.load_receipt(target)
+        if receipt is None:
+            # No install receipt: run the full managed setup path.
+            return await module_ace_music.setup(context, download_models)
+        if module_ace_music.verify_weights_strict(target / 'models'):
+            if not download_models:
+                return InstallOutcome('manual', 'ACE Music weights are missing or unverified. Rerun setup with model downloads to acquire the reviewed pinned files.')
+            return await module_ace_music._download_models(context, target, receipt)
+        return InstallOutcome('verified', 'ACE Music installation receipt and pinned weights verified.')
     if module.state == 'ready':
         return InstallOutcome('verified', 'Current bounded tool or runtime/model checks passed. No engine files were changed.')
     if identifier == 'music_beats':
@@ -737,6 +751,12 @@ async def install(context: InstallContext, identifier: ModuleId, download_models
         result = await _native_weights(context, target, assets, download_models) if owned else await _native(context, target, assets, download_models)
         if target.is_dir():
             _record_owned(context, identifier, target, version)
+        return result
+    if identifier == 'ace_music':
+        from . import module_ace_music
+        result = await module_ace_music.setup(context, download_models)
+        if target.is_dir():
+            _record_owned(context, identifier, target, SOURCE_PINS[identifier].commit)
         return result
     if identifier not in ('ace_step', 'singing', 'speech', 'separation', 'video', 'kokoro', 'chatterbox', 'wan22', 'rvc', 'stable_audio3'):
         return InstallOutcome('manual', 'Complete this tool installation using the reviewed instructions.')

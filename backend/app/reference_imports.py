@@ -824,6 +824,8 @@ async def _transcribe_whisper(public: ReferenceImport, source: Path, workspace: 
     output = workspace / 'whisper-output'
     await _run_tool([ffmpeg, '-nostdin', '-v', 'error', '-y', '-protocol_whitelist', 'file,pipe', '-format_whitelist', 'wav,mp3,flac,ogg,mov,matroska,webm,aac', '-i', str(source), '-map', '0:a:0', '-vn', '-t', str(MAX_DURATION), '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le', str(wav)], workspace, timeout=120, identifier=public.id)
     from .stems import gpu_lock
+    from .resource_admission import require_accelerator_available
+    require_accelerator_available()
     async with gpu_lock:
         await _run_tool([binary, '-m', str(model), '-f', str(wav), '-osrt', '-of', str(output), '-l', public.request.subtitle_language or 'auto'], workspace, timeout=900, identifier=public.id)
     subtitles = _confined_file(output.with_suffix('.srt'), workspace)

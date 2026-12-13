@@ -5,22 +5,26 @@ import { RouterLink } from 'vue-router'
 import * as aceMusic from '../../api/aceMusic'
 import type { AceMusicEngineStatus, AceMusicJob } from '../../api/aceMusic'
 import { ApiError } from '../../api/http'
+import { createPollingLoop } from '../../composables/polling'
+import MusicTermsCard from '../../components/shared/MusicTermsCard.vue'
 
-const { t } = useI18n()
+const { t, te } = useI18n()
 const engineStatus = ref<AceMusicEngineStatus | null>(null)
 const jobs = ref<AceMusicJob[]>([])
 const historyIncomplete = ref(false)
 const busy = ref(false)
 const error = ref('')
+const termsBlocked = ref(false)
 
-// Form fields
+// Form fields. Blank seed means "no explicit seed" (null), never 0; an
+// explicit 0 is a valid seed. Blank duration means model-led (null).
 const title = ref('')
 const prompt = ref('')
 const lyrics = ref('')
 const durationMode = ref<'auto' | 'manual'>('auto')
-const duration = ref(60)
+const duration = ref<number | ''>(60)
 const seedMode = ref<'random' | 'manual'>('random')
-const seed = ref(0)
+const seed = ref<number | ''>(0)
 
 const ready = computed(() =>
   engineStatus.value?.supported === true &&
@@ -28,91 +32,127 @@ const ready = computed(() =>
   engineStatus.value.weights_ready === true
 )
 
+const readinessKey = computed(() =>
+  !engineStatus.value?.supported ? 'unsupported'
+    : !engineStatus.value.installed ? 'missingEngine'
+    : !engineStatus.value.weights_ready ? 'missingWeights'
+    : 'ready')
+
 const active = computed(() =>
-  jobs.value.some(job => job.status === 'queued' || job.status === 'running')
-)
+  jobs.value.some(job => job.status === 'queued' || job.status === 'running'))
+
+const quarantined = computed(() => jobs.value.some(job => job.quarantined))
+
+const durationValid = computed(() =>
+  durationMode.value === 'auto' ||
+  (duration.value !== '' && Number.isInteger(duration.value) && duration.value >= 10 && duration.value <= 600))
+
+const seedValid = computed(() =>
+  seedMode.value === 'random' ||
+  (seed.value !== '' && Number.isInteger(seed.value) && seed.value >= 0 && seed.value <= 2147483647))
 
 const canGenerate = computed(() =>
-  ready.value && !active.value && !busy.value && prompt.value.trim().length > 0
-)
+  !termsBlocked.value && ready.value && !active.value && !busy.value && !quarantined.value &&
+  prompt.value.trim().length > 0 && prompt.value.length <= 4000 &&
+  title.value.length <= 500 && lyrics.value.length <= 20000 &&
+  durationValid.value && seedValid.value)
 
 function ongoing(job: AceMusicJob): boolean {
   return job.status === 'queued' || job.status === 'running'
 }
 
 let alive = true
+let generation = 0
+let controller: AbortController | undefined
 
-onMounted(async () => {
-  try {
-    await refresh()
-  } catch {
-    error.value = t('aceMusic.loadFailed')
+function errorText(code: string | null | undefined, fallback: string): string {
+  if (code && te(`aceMusic.errors.${code}`)) return t(`aceMusic.errors.${code}`)
+  switch (code) {
+    case 'music_terms_required':
+    case 'music_noncommercial_disabled':
+    case 'ace_music_terms_unavailable':
+      return t('aceMusic.termsBlocked')
+    case 'insufficient_disk':
+      return t('aceMusic.errors.insufficient_disk')
+    default:
+      return t(fallback)
   }
-  startPolling()
-})
-
-onBeforeUnmount(() => {
-  alive = false
-  if (pollTimer !== null) clearInterval(pollTimer)
-})
-
-async function refresh() {
-  const [status, jobsResponse] = await Promise.all([
-    aceMusic.fetchEngineStatus(),
-    aceMusic.fetchJobs(),
-  ])
-  if (!alive) return
-  engineStatus.value = status
-  jobs.value = jobsResponse.jobs
-  historyIncomplete.value = jobsResponse.history_incomplete ?? false
 }
 
-let pollTimer: ReturnType<typeof setInterval> | null = null
+const poll = createPollingLoop(async context => {
+  try {
+    const response = await aceMusic.fetchJobs(context.signal)
+    if (!context.isCurrent() || !alive) return false
+    jobs.value = response.jobs
+    historyIncomplete.value = response.history_incomplete ?? false
+  } catch {
+    // Polling errors are non-fatal; the next tick retries.
+  }
+  return active.value
+}, 2500)
 
-function startPolling() {
-  pollTimer = setInterval(async () => {
-    if (!alive) return
-    try {
-      await refresh()
-    } catch {
-      // Polling errors are non-fatal
-    }
-  }, 2500)
-}
-
-async function generate() {
-  if (!canGenerate.value) return
+async function action(work: (signal: AbortSignal, isCurrent: () => boolean) => Promise<void>, failure = 'aceMusic.actionFailed') {
+  if (!alive || busy.value) return
+  poll.stop()
+  const token = ++generation
+  const request = new AbortController()
+  const isCurrent = () => alive && token === generation && !request.signal.aborted
+  controller = request
   busy.value = true
   error.value = ''
   try {
-    const request: aceMusic.AceMusicRequest = {
-      engine: 'ace_music',
-      title: title.value.trim(),
-      prompt: prompt.value.trim(),
-      lyrics: lyrics.value,
-      duration_seconds: durationMode.value === 'manual' ? duration.value : null,
-      seed: seedMode.value === 'manual' ? seed.value : null,
-    }
-    await aceMusic.submitJob(request)
-    await refresh()
-  } catch (err) {
-    if (err instanceof ApiError) {
-      error.value = err.message
-    } else {
-      error.value = t('aceMusic.actionFailed')
-    }
+    await work(request.signal, isCurrent)
+  } catch (cause) {
+    if (isCurrent()) error.value = errorText(cause instanceof ApiError ? cause.message : null, failure)
   } finally {
-    busy.value = false
+    if (isCurrent()) {
+      busy.value = false
+      controller = undefined
+      if (active.value) poll.start(false)
+    }
   }
 }
 
-async function cancel(identifier: string) {
-  try {
-    await aceMusic.cancelJob(identifier)
-    await refresh()
-  } catch {
-    error.value = t('aceMusic.actionFailed')
+function load() {
+  return action(async (signal, isCurrent) => {
+    const [status, history] = await Promise.allSettled([
+      aceMusic.fetchEngineStatus(signal),
+      aceMusic.fetchJobs(signal),
+    ])
+    if (!isCurrent()) return
+    if (status.status === 'fulfilled') engineStatus.value = status.value
+    if (history.status === 'fulfilled') {
+      jobs.value = history.value.jobs
+      historyIncomplete.value = history.value.history_incomplete ?? false
+    }
+    if (status.status === 'rejected' || history.status === 'rejected') error.value = t('aceMusic.loadFailed')
+  }, 'aceMusic.loadFailed')
+}
+
+function generate() {
+  if (!canGenerate.value) return
+  const request: aceMusic.AceMusicRequest = {
+    engine: 'ace_music',
+    title: title.value.trim(),
+    prompt: prompt.value.trim(),
+    lyrics: lyrics.value,
+    duration_seconds: durationMode.value === 'manual' && duration.value !== '' ? duration.value : null,
+    seed: seedMode.value === 'manual' && seed.value !== '' ? seed.value : null,
   }
+  return action(async (signal, isCurrent) => {
+    // A lost response is reconciled by the next poll; never auto-resubmit.
+    const response = await aceMusic.submitJob(request, signal)
+    if (isCurrent()) jobs.value = [response, ...jobs.value.filter(job => job.id !== response.id)]
+  })
+}
+
+function cancel(job: AceMusicJob) {
+  return action(async (signal, isCurrent) => {
+    // A 200 on cancel is not proof of termination: the job stays visible and
+    // polling continues until the backend reports a terminal state.
+    const response = await aceMusic.cancelJob(job.id, signal)
+    if (isCurrent()) jobs.value = jobs.value.map(existing => existing.id === response.id ? response : existing)
+  })
 }
 
 function stageLabel(stage: AceMusicJob['stage']): string {
@@ -139,219 +179,209 @@ function statusLabel(status: AceMusicJob['status']): string {
   }
   return labels[status]
 }
+
+function progressLabel(job: AceMusicJob): string {
+  if (job.stage === 'finished') return t('aceMusic.stages.finished')
+  // A null progress value is indeterminate; never fabricate a percentage.
+  if (job.progress === null || job.progress === undefined) return t('aceMusic.progressIndeterminate')
+  return `${stageLabel(job.stage)} · ${job.progress}%`
+}
+
+function durationLabel(job: AceMusicJob): string {
+  if (job.actual_duration_seconds === null || job.actual_duration_seconds === undefined) return ''
+  return t('aceMusic.actualDuration', { seconds: Math.round(job.actual_duration_seconds) })
+}
+
+onMounted(() => {
+  void load()
+  if (active.value) poll.start()
+})
+
+onBeforeUnmount(() => {
+  alive = false
+  ++generation
+  controller?.abort()
+  poll.stop()
+})
 </script>
 
 <template>
-  <div class="ace-music-panel">
-    <h2>{{ t('aceMusic.title') }}</h2>
-
-    <!-- Engine status -->
-    <div v-if="engineStatus" class="engine-status" :class="{ ready, unsupported: !engineStatus.supported }">
-      <p v-if="!engineStatus.supported">{{ t('aceMusic.unsupported') }}</p>
-      <p v-else-if="!engineStatus.installed">{{ t('aceMusic.missingEngine') }}</p>
-      <p v-else-if="!engineStatus.weights_ready">{{ t('aceMusic.missingWeights') }}</p>
-      <p v-else>{{ t('aceMusic.ready') }}</p>
-      <RouterLink v-if="!engineStatus.installed || !engineStatus.weights_ready" to="/settings">
+  <div class="music-panel ace-music-panel">
+    <h2 class="music-title">{{ t('aceMusic.title') }}</h2>
+    <p v-if="readinessKey !== 'ready'" class="warning">
+      {{ t(`aceMusic.${readinessKey}`) }}
+      <RouterLink v-if="readinessKey !== 'unsupported'" to="/settings/modules" class="text-accent1 underline">
         {{ t('aceMusic.goToSettings') }}
       </RouterLink>
-    </div>
+    </p>
+    <p v-else class="text-xs text-text-dim">{{ t('aceMusic.ready') }}</p>
+    <p v-if="error" class="error" role="alert">{{ error }}</p>
+    <p v-if="termsBlocked" class="warning" role="status">{{ t('aceMusic.termsBlocked') }}</p>
+    <p v-if="quarantined" class="warning" role="status">{{ t('aceMusic.quarantinedHint') }}</p>
 
-    <!-- Error display -->
-    <div v-if="error" class="error-message">{{ error }}</div>
-
-    <!-- Generation form -->
-    <form v-if="ready" class="generation-form" @submit.prevent="generate">
-      <div class="form-field">
-        <label for="ace-music-title">{{ t('aceMusic.titleLabel') }}</label>
-        <input id="ace-music-title" v-model="title" type="text" :placeholder="t('aceMusic.titlePlaceholder')" maxlength="500" />
+    <form class="music-form" @submit.prevent="generate">
+      <label class="music-label">
+        {{ t('aceMusic.titleLabel') }}
+        <input v-model="title" name="title" type="text" maxlength="500" :disabled="busy" class="music-input" />
+      </label>
+      <label class="music-label">
+        {{ t('aceMusic.promptLabel') }}
+        <textarea v-model="prompt" name="prompt" required maxlength="4000" :disabled="busy" class="music-input" rows="3" />
+      </label>
+      <label class="music-label">
+        {{ t('aceMusic.lyricsLabel') }}
+        <textarea v-model="lyrics" name="lyrics" maxlength="20000" :disabled="busy" class="music-input" rows="4" />
+      </label>
+      <p class="text-xs text-text-dim">{{ t('aceMusic.lyricsHint') }}</p>
+      <div class="field-row">
+        <label class="music-label">
+          {{ t('aceMusic.durationLabel') }}
+          <select v-model="durationMode" name="durationMode" :disabled="busy" class="music-input">
+            <option value="auto">{{ t('aceMusic.durationAuto') }}</option>
+            <option value="manual">{{ t('aceMusic.durationManual') }}</option>
+          </select>
+        </label>
+        <label v-if="durationMode === 'manual'" class="music-label">
+          <input v-model.number="duration" name="duration" type="number" min="10" max="600" step="1" :disabled="busy" class="music-input" />
+        </label>
       </div>
-
-      <div class="form-field">
-        <label for="ace-music-prompt">{{ t('aceMusic.promptLabel') }}</label>
-        <textarea id="ace-music-prompt" v-model="prompt" rows="4" :placeholder="t('aceMusic.promptPlaceholder')" maxlength="4000" required />
+      <p class="text-xs text-text-dim">{{ t('aceMusic.durationHint') }}</p>
+      <div class="field-row">
+        <label class="music-label">
+          {{ t('aceMusic.seedLabel') }}
+          <select v-model="seedMode" name="seedMode" :disabled="busy" class="music-input">
+            <option value="random">{{ t('aceMusic.seedRandom') }}</option>
+            <option value="manual">{{ t('aceMusic.seedManual') }}</option>
+          </select>
+        </label>
+        <label v-if="seedMode === 'manual'" class="music-label">
+          <input v-model.number="seed" name="seed" type="number" min="0" max="2147483647" step="1" :disabled="busy" class="music-input" />
+        </label>
       </div>
-
-      <div class="form-field">
-        <label for="ace-music-lyrics">{{ t('aceMusic.lyricsLabel') }}</label>
-        <textarea id="ace-music-lyrics" v-model="lyrics" rows="6" :placeholder="t('aceMusic.lyricsPlaceholder')" maxlength="20000" />
-        <small>{{ t('aceMusic.lyricsHint') }}</small>
-      </div>
-
-      <div class="form-field">
-        <label>{{ t('aceMusic.durationLabel') }}</label>
-        <div class="radio-group">
-          <label>
-            <input v-model="durationMode" type="radio" value="auto" />
-            {{ t('aceMusic.durationAuto') }}
-          </label>
-          <label>
-            <input v-model="durationMode" type="radio" value="manual" />
-            {{ t('aceMusic.durationManual') }}
-          </label>
-        </div>
-        <input v-if="durationMode === 'manual'" v-model.number="duration" type="number" min="10" max="600" step="1" />
-        <small>{{ t('aceMusic.durationHint') }}</small>
-      </div>
-
-      <div class="form-field">
-        <label>{{ t('aceMusic.seedLabel') }}</label>
-        <div class="radio-group">
-          <label>
-            <input v-model="seedMode" type="radio" value="random" />
-            {{ t('aceMusic.seedRandom') }}
-          </label>
-          <label>
-            <input v-model="seedMode" type="radio" value="manual" />
-            {{ t('aceMusic.seedManual') }}
-          </label>
-        </div>
-        <input v-if="seedMode === 'manual'" v-model.number="seed" type="number" min="0" max="2147483647" step="1" />
-      </div>
-
-      <button type="submit" :disabled="!canGenerate || busy">
+      <MusicTermsCard engine="ace_music" operation="generation" @blocked="termsBlocked = $event" />
+      <button type="submit" class="music-button accent-gradient text-white" :disabled="!canGenerate">
         {{ busy ? t('aceMusic.generating') : t('aceMusic.generate') }}
       </button>
+      <p v-if="active" class="text-xs text-text-dim">{{ t('aceMusic.generating') }}</p>
     </form>
 
-    <!-- Job history -->
-    <div v-if="jobs.length > 0" class="job-history">
+    <section class="history">
       <h3>{{ t('aceMusic.history') }}</h3>
-      <div v-if="historyIncomplete" class="warning">{{ t('aceMusic.historyIncomplete') }}</div>
-      <ul>
+      <p v-if="historyIncomplete" class="warning">{{ t('aceMusic.historyIncomplete') }}</p>
+      <ul class="job-list">
         <li v-for="job in jobs" :key="job.id" class="job-item" :class="job.status">
           <div class="job-info">
-            <span class="job-title">{{ job.request.title || job.request.prompt.slice(0, 50) }}</span>
+            <span class="job-title">{{ job.request.title || job.id.slice(0, 8) }}</span>
             <span class="job-status">{{ statusLabel(job.status) }}</span>
-            <span v-if="ongoing(job)" class="job-stage">{{ stageLabel(job.stage) }}</span>
-            <span v-if="job.status === 'done' && job.actual_duration_seconds" class="job-duration">
-              {{ Math.round(job.actual_duration_seconds) }}s
+            <span v-if="ongoing(job)" class="job-stage">{{ progressLabel(job) }}</span>
+            <span v-if="job.effective_seed !== null && job.effective_seed !== undefined" class="job-stage">
+              {{ t('aceMusic.effectiveSeed', { seed: job.effective_seed }) }}
             </span>
-            <span v-if="job.error_code" class="job-error">{{ job.error_code }}</span>
+            <span v-if="durationLabel(job)" class="job-stage">{{ durationLabel(job) }}</span>
+            <span v-if="job.quarantined" class="job-error">{{ t('aceMusic.quarantined') }}</span>
+            <span v-else-if="job.error_code" class="job-error">{{ errorText(job.error_code, 'aceMusic.actionFailed') }}</span>
           </div>
-          <div v-if="ongoing(job)" class="job-actions">
-            <button @click="cancel(job.id)">{{ t('aceMusic.cancel') }}</button>
-          </div>
-          <div v-if="job.track" class="job-track">
-            <audio :src="job.track.audio_url" controls />
-          </div>
+          <audio v-if="job.track" controls :src="job.track.audio_url" class="job-audio" />
+          <button v-if="ongoing(job)" type="button" class="music-button" :disabled="busy" @click="cancel(job)">
+            {{ job.stage === 'stopping' ? t('aceMusic.cancelling') : t('aceMusic.cancel') }}
+          </button>
         </li>
       </ul>
-    </div>
+    </section>
 
-    <!-- Attribution -->
-    <div class="attribution">
-      <p>
-        {{ t('aceMusic.attribution') }}
-        <a href="https://acemusic.ai" target="_blank" rel="noopener">ACE Music</a>
-      </p>
-    </div>
+    <footer class="attribution">
+      {{ t('aceMusic.attribution') }}
+      <a href="https://github.com/ACE-Music/ACE-Music-V1-Flash" rel="noopener" target="_blank">ACE-Music-V1-Flash</a>
+    </footer>
   </div>
 </template>
 
 <style scoped>
 .ace-music-panel {
-  padding: 1rem;
-  max-width: 800px;
+  max-width: 720px;
+  margin: 0 auto;
+  padding: 1.5rem;
 }
 
-.engine-status {
-  padding: 0.75rem;
-  border-radius: 8px;
-  margin-bottom: 1rem;
-  background: var(--bg-secondary, #1a1a2e);
-}
-
-.engine-status.ready {
-  border-left: 3px solid #22c55e;
-}
-
-.engine-status.unsupported {
-  border-left: 3px solid #ef4444;
-}
-
-.error-message {
-  padding: 0.75rem;
-  border-radius: 8px;
-  background: rgba(239, 68, 68, 0.1);
-  border-left: 3px solid #ef4444;
+.music-title {
+  font-size: 1.5rem;
+  font-weight: 700;
   margin-bottom: 1rem;
 }
 
-.generation-form {
+.music-form {
   display: flex;
   flex-direction: column;
-  gap: 1rem;
+  gap: 0.75rem;
+  margin-bottom: 2rem;
 }
 
-.form-field {
+.music-label {
   display: flex;
   flex-direction: column;
   gap: 0.25rem;
-}
-
-.form-field label {
-  font-weight: 600;
   font-size: 0.875rem;
+  font-weight: 500;
 }
 
-.form-field input,
-.form-field textarea {
+.music-input {
   padding: 0.5rem;
   border-radius: 6px;
-  border: 1px solid var(--border, #333);
-  background: var(--bg-input, #16213e);
-  color: var(--text, #eee);
+  border: 1px solid var(--border, #444);
+  background: var(--bg-input, #1a1a1a);
+  color: inherit;
+  font: inherit;
 }
 
-.form-field small {
-  font-size: 0.75rem;
-  opacity: 0.7;
-}
-
-.radio-group {
+.field-row {
   display: flex;
-  gap: 1rem;
+  gap: 0.75rem;
+  align-items: flex-end;
 }
 
-.radio-group label {
-  display: flex;
-  align-items: center;
-  gap: 0.25rem;
-  font-weight: normal;
-}
-
-button[type="submit"] {
-  padding: 0.75rem 1.5rem;
-  border-radius: 8px;
-  border: none;
-  background: #4f46e5;
-  color: white;
-  font-weight: 600;
+.music-button {
+  padding: 0.5rem 1rem;
+  border-radius: 6px;
+  border: 1px solid var(--border, #444);
+  background: var(--bg-button, #2a2a2a);
+  color: inherit;
   cursor: pointer;
+  font: inherit;
 }
 
-button[type="submit"]:disabled {
+.music-button:disabled {
   opacity: 0.5;
   cursor: not-allowed;
 }
 
-.job-history {
+.error {
+  padding: 0.5rem;
+  border-radius: 6px;
+  background: rgba(239, 68, 68, 0.1);
+  color: #ef4444;
+  font-size: 0.875rem;
+  margin-bottom: 0.5rem;
+}
+
+.history {
   margin-top: 2rem;
 }
 
-.job-history ul {
+.job-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
   list-style: none;
   padding: 0;
 }
 
 .job-item {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
   padding: 0.75rem;
   border-radius: 8px;
-  margin-bottom: 0.5rem;
-  background: var(--bg-secondary, #1a1a2e);
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
+  background: var(--bg-card, #222);
 }
 
 .job-item.done {
@@ -362,8 +392,13 @@ button[type="submit"]:disabled {
   border-left: 3px solid #ef4444;
 }
 
-.job-item.cancelled {
+.job-item.cancelled,
+.job-item.interrupted {
   border-left: 3px solid #f59e0b;
+}
+
+.job-item:has(.job-error) {
+  border-left-color: #f59e0b;
 }
 
 .job-info {
@@ -389,6 +424,10 @@ button[type="submit"]:disabled {
 .job-error {
   font-size: 0.75rem;
   color: #ef4444;
+}
+
+.job-audio {
+  width: 100%;
 }
 
 .warning {

@@ -1,11 +1,36 @@
 """Resolve recording references on the backend; reject traversal and symlink escapes."""
 from __future__ import annotations
 
+import sqlite3
 from pathlib import Path
 from typing import Literal
 from . import db
 from .music_lora_contracts import MusicLoraError
 from .music_training_source_contracts import MusicLoraSource
+
+
+def _has_ace_music_ancestor(row: sqlite3.Row) -> bool:
+    """True when a recorded track's declared ancestors include ACE Music output."""
+    import json
+    params_raw: object = row['params_json'] if 'params_json' in row.keys() else None
+    if not isinstance(params_raw, str):
+        return False
+    try:
+        params: object = json.loads(params_raw)
+    except ValueError:
+        return False
+    if not isinstance(params, dict):
+        return False
+    ancestors: object = params.get('source_track_ids')
+    if not isinstance(ancestors, list) or not 0 < len(ancestors) <= 100:
+        return False
+    for identifier in ancestors:
+        if not isinstance(identifier, int) or isinstance(identifier, bool):
+            return False
+        parent = db.get_track(identifier)
+        if parent is not None and parent['model'] == 'ace_music':
+            return True
+    return False
 
 
 def source_path(sample: MusicLoraSource, *, prefix: Literal['stable_lora', 'music_training']) -> Path:
@@ -25,6 +50,11 @@ def source_path(sample: MusicLoraSource, *, prefix: Literal['stable_lora', 'musi
             # The ACE Music v1 Flash community license forbids using its outputs
             # to improve unrelated AI models, so generated tracks cannot seed
             # LoRA/dataset training.
+            raise MusicLoraError(prefix + '_track_license_restricted', 422)
+        if row is not None and row['model'] == 'editor' and _has_ace_music_ancestor(row):
+            # Editor-derived tracks record provable ancestry; an ACE Music
+            # ancestor carries the same restriction. Bounded to one recorded
+            # level — no guessing from audio content.
             raise MusicLoraError(prefix + '_track_license_restricted', 422)
         value: object = row['audio_path'] if row is not None else None
         if not isinstance(value, str):

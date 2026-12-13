@@ -66,7 +66,7 @@ async function input(node: HTMLElement, name: string, value: string) {
   if (!(element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement || element instanceof HTMLSelectElement)) throw new Error(`Missing ${name}`)
   element.value = value; element.dispatchEvent(new Event(element instanceof HTMLSelectElement ? 'change' : 'input', { bubbles: true })); await settle()
 }
-async function select(node: HTMLElement, engine: typeof engines[number]) {
+async function select(node: HTMLElement, engine: 'ace_step' | 'yue2' | 'stable_audio3' | 'ace_music') {
   const element = node.querySelector<HTMLInputElement>(`input[name="model_${engine}"]`)
   if (!element) throw new Error(`Missing model ${engine}`)
   element.click(); await settle()
@@ -104,6 +104,25 @@ it('previews selection order and a separate variation count for every model with
   expect(api.previewMusicQueue).toHaveBeenCalledWith(expect.objectContaining({ brief: expect.objectContaining({ description: 'Warm piano and brushed drums' }), selections: [expect.objectContaining({ engine: 'stable_audio3', variations: 3 }), expect.objectContaining({ engine: 'ace_step', variations: 2 })] }), expect.any(AbortSignal))
   expect(node.querySelector('[data-variation-total]')?.textContent).toContain('5')
   expect(api.controlMusicQueue).not.toHaveBeenCalled(); expect(api.enqueueMusicQueue).not.toHaveBeenCalled()
+})
+
+it('selects ACE Music as a fourth engine without variant, precision, or adapter settings', async () => {
+  const aceReadiness = { engine: 'ace_music' as const, supported: true, installed: true, weights_ready: true,
+    managed_status: 'one_shot' as const, owned_instance: null, ready: true, error_code: '', setup_href: '/settings#module-ace_music' }
+  api.musicQueueCatalog.mockResolvedValue({ ...catalog, engines: [...catalog.engines, aceReadiness] })
+  const { node } = await mount()
+  await input(node, 'description', 'Warm synthwave night drive')
+  await select(node, 'ace_music')
+  await vi.advanceTimersByTimeAsync(350); await settle()
+  expect(node.textContent).toContain('ACE Music V1 Flash')
+  expect(node.textContent).toContain('model-led')
+  expect(api.previewMusicQueue).toHaveBeenCalledWith(
+    expect.objectContaining({ selections: [expect.not.objectContaining({ variant: expect.anything(), precision: expect.anything(), adapter: expect.anything() })] }),
+    expect.any(AbortSignal))
+  const selection = vi.mocked(api.previewMusicQueue).mock.calls[0]?.[0]?.selections[0]
+  expect(selection).toEqual({ engine: 'ace_music', variations: 1 })
+  expect(api.enqueueMusicQueue).not.toHaveBeenCalled()
+  expect(api.controlMusicQueue).not.toHaveBeenCalled()
 })
 
 it('explains incompatible vocal models and preserves lyrics while changing brief mode', async () => {

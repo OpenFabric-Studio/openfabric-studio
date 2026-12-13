@@ -144,6 +144,8 @@ export type AceMusicJob = {
   "track"?: (SavedTrack | null)
   "error_code"?: (string | null)
   "actual_duration_seconds"?: (number | null)
+  "runtime_settings"?: (AceMusicRuntimeSettings | null)
+  "quarantined"?: boolean
 }
 
 export type AceMusicJobs = {
@@ -158,6 +160,13 @@ export type AceMusicRequest = {
   "lyrics"?: string
   "duration_seconds"?: (number | null)
   "seed"?: (number | null)
+}
+
+export type AceMusicRuntimeSettings = {
+  "backend": string
+  "language_model": string
+  "audio": string
+  "precision": number
 }
 
 export type Adjustment = {
@@ -40761,6 +40770,38 @@ const schemas = {
     ],
     "type": "object"
   },
+  "AceMusicRuntimeSettings": {
+    "additionalProperties": false,
+    "properties": {
+      "backend": {
+        "maxLength": 40,
+        "minLength": 1,
+        "type": "string"
+      },
+      "language_model": {
+        "maxLength": 40,
+        "minLength": 1,
+        "type": "string"
+      },
+      "audio": {
+        "maxLength": 40,
+        "minLength": 1,
+        "type": "string"
+      },
+      "precision": {
+        "maximum": 64,
+        "minimum": 1,
+        "type": "integer"
+      }
+    },
+    "required": [
+      "backend",
+      "language_model",
+      "audio",
+      "precision"
+    ],
+    "type": "object"
+  },
   "AceMusicJob": {
     "properties": {
       "id": {
@@ -40841,6 +40882,19 @@ const schemas = {
             "type": "null"
           }
         ]
+      },
+      "runtime_settings": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/AceMusicRuntimeSettings"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "quarantined": {
+        "type": "boolean"
       }
     },
     "required": [

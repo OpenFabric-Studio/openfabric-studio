@@ -71,11 +71,9 @@ async def engine() -> AceMusicEngineStatus:
 
 
 def _weights_ready() -> bool:
-    from ..ace_music_runtime import resolve_paths, _weights_present
-    paths = resolve_paths()
-    if paths is None:
-        return False
-    return _weights_present(paths.models_dir)
+    from .. import module_ace_music
+    from ..module_catalog import configured_environment
+    return module_ace_music.weights_ready(configured_environment())
 
 
 @router.get('/jobs', response_model=AceMusicJobs)
@@ -86,7 +84,7 @@ async def jobs() -> AceMusicJobs:
 @router.post('/jobs', response_model=AceMusicJob)
 async def submit(body: AceMusicRequest) -> AceMusicJob:
     require_usage('ace_music', 'generation')
-    return ace_music_jobs.submit(body)
+    return await ace_music_jobs.submit(body)
 
 
 @router.get('/jobs/{identifier}', response_model=AceMusicJob)
@@ -96,4 +94,4 @@ async def job(identifier: str) -> AceMusicJob:
 
 @router.post('/jobs/{identifier}/cancel', response_model=AceMusicJob)
 async def cancel(identifier: str) -> AceMusicJob:
-    return ace_music_jobs.cancel(identifier)
+    return await ace_music_jobs.cancel(identifier)

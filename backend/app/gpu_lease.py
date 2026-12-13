@@ -24,10 +24,25 @@ def gpu_owner(lock: asyncio.Lock) -> GpuOwner:
 
 
 @asynccontextmanager
-async def gpu_lease(lock: asyncio.Lock, reason: VoiceQueueReason, label: str = '') -> AsyncIterator[None]:
+async def gpu_lease(
+    lock: asyncio.Lock,
+    reason: VoiceQueueReason,
+    label: str = '',
+    *,
+    engine: str = '',
+) -> AsyncIterator[None]:
+    """Hold the shared accelerator lock, honoring the ACE Music quarantine.
+
+    An unresolved ACE Music quarantine means an owned native worker may still
+    be executing outside this lock; no other accelerator operation may start
+    until verified recovery clears it. ACE Music's own lease is exempt — its
+    job machinery is exactly what the quarantine is tracking. Verified
+    shutdown and recovery paths never pass through this check.
+    """
     from .music_queue_ownership import require_access
-    from .resource_admission import admission_lock
+    from .resource_admission import admission_lock, require_accelerator_available
     require_access()
+    require_accelerator_available(engine=engine)
     async with lock:
         async with admission_lock:
             require_access()

@@ -80,7 +80,7 @@ DEFINITIONS: Mapping[ModuleId, ModuleDefinition] = {
     'chatterbox': ModuleDefinition('chatterbox', 'Chatterbox', 'Zero-shot voice clone from Chatterbox (MIT, Resemble AI). Original and multilingual can use cuda, cpu, or mps. Turbo is not a Mac path.', ('media',), ('pyproject.toml', 'src/chatterbox/tts.py'), ('chatterbox-tts',), None, 'Clone the pinned Chatterbox checkout with ./setup_chatterbox.sh or Settings. Weights are not downloaded. Turbo is not called and is not claimed to work on a Mac. This does not replace GPT-SoVITS.', 'https://github.com/resemble-ai/chatterbox'),
     'wan22': ModuleDefinition('wan22', 'Wan 2.2 5B', 'Text and image to video with Wan 2.2 TI2V-5B through mlx-video on Apple Silicon. 14B, S2V, and Animate are not wired.', ('media',), ('pyproject.toml', 'mlx_video/models/wan_2/generate.py'), ('mlx-video',), None, 'Clone the pinned mlx-video checkout with ./setup_wan22.sh or Settings. Apple Silicon only. OpenFabric does not download Wan 2.2 TI2V-5B weights and does not set up 14B, S2V, or Animate.', 'https://github.com/Blaizzy/mlx-video'),
     'rvc': ModuleDefinition('rvc', 'RVC', 'Timbre conversion with RVC (MIT). On a Mac this is CPU, not GPU. Seed-VC singing stays separate.', ('media',), ('webui.py', 'infer'), ('torch', 'soundfile', 'librosa', 'faiss-cpu', 'transformers'), None, 'Clone the pinned RVC checkout with ./setup_rvc.sh or Settings and install CPU packages from PyPI. HuBERT, RMVPE, and trained voices are not downloaded. On a Mac this does not use the GPU. Seed-VC is unchanged.', 'https://github.com/RVC-Project/Retrieval-based-Voice-Conversion-WebUI'),
-    'ace_music': ModuleDefinition('ace_music', 'ACE Music V1 Flash', 'Whole-song generation with ACE-Music-V1-Flash. Up to 10 min, 48kHz stereo, 30 languages. Apple Silicon MLX 4-bit only in this integration.', ('media',), ('Cargo.toml', 'src/crates/acemusic/src/main.rs', 'pyproject.toml', 'acemusic/__init__.py'), ('uv',), None, 'Clone the ACE-Music repository at the pinned release, build the native CLI, install the Python MLX environment, and download the reviewed model weights. Apple Silicon only. Model weights use the ACE Music v1 Flash Community License.', 'https://github.com/ACE-Music/ACE-Music-V1-Flash'),
+    'ace_music': ModuleDefinition('ace_music', 'ACE Music V1 Flash', 'Whole-song generation with ACE-Music-V1-Flash. Up to 10 min, 48kHz stereo, 30 languages. Apple Silicon MLX 4-bit only in this integration.', ('media',), ('Cargo.toml', 'src/crates/acemusic/src/main.rs', 'pyproject.toml', 'acemusic/__init__.py'), ('numpy', 'scipy', 'pyyaml', 'soundfile', 'tinytag', 'loguru', 'transformers', 'safetensors', 'py3langid', 'mlx', 'mlx-lm', 'mlx-dspark'), 10_867_225_957, 'Clone the ACE-Music repository at the pinned release, build the native CLI, install the Python MLX environment, and download the reviewed model weights. Apple Silicon only. Model weights use the ACE Music v1 Flash Community License.', 'https://github.com/ACE-Music/ACE-Music-V1-Flash'),
 }
 
 
@@ -325,11 +325,17 @@ async def inventory(environment: ModuleEnvironment | None = None) -> ModuleInven
                 evidence.append(_evidence('local_model_files', 'Required local model files passed bounded structural checks; generation remains unverified.' if files else 'Required local model files are missing or incomplete. Setup can finish the reviewed model files.', files))
                 if state == 'installed' and not files:
                     state = 'partial'
+            if identifier == 'ace_music':
+                from . import module_ace_music
+                weights = module_ace_music.weights_ready(env)
+                evidence.append(_evidence('local_model_files', 'Pinned ACE Music model files match the reviewed manifest identity.' if weights else 'ACE Music model files are missing or unverified. Setup with model downloads acquires the reviewed pinned files.', weights))
+                if state == 'installed' and not weights:
+                    state = 'partial'
             if identifier == 'yue2' and native_installed and state == 'installed' and not native_setup_present(env):
                 state = 'partial'
         prerequisites = env.uv is not None and (identifier == 'separation' or shutil.which('git') is not None)
         existing_music = identifier in AUTOMATIC_MUSIC_MODELS and engine_python(env.paths[identifier], env.platform).is_file() and all((env.paths[identifier] / marker).exists() for marker in definition.source_markers)
-        automatic = support and (existing_music or identifier == 'yue2' and native_installed or managed and (identifier in ('speaker_review', 'music_dsp', 'music_beats') or (identifier in ('media', 'yue2') and platform_key(env) in ('win32-x64', 'darwin-arm64')) or identifier in ('ace_step', 'separation', 'video', 'speech', 'singing', 'kokoro', 'chatterbox', 'wan22', 'rvc', 'stable_audio3') and prerequisites))
+        automatic = support and (existing_music or identifier == 'yue2' and native_installed or managed and (identifier in ('speaker_review', 'music_dsp', 'music_beats') or (identifier in ('media', 'yue2') and platform_key(env) in ('win32-x64', 'darwin-arm64')) or (identifier == 'ace_music' and platform_key(env) == 'darwin-arm64') or identifier in ('ace_step', 'separation', 'video', 'speech', 'singing', 'kokoro', 'chatterbox', 'wan22', 'rvc', 'stable_audio3') and prerequisites))
         automation: Literal['unsupported', 'automatic', 'manual'] = 'unsupported' if not support else 'automatic' if automatic else 'manual'
         actions = [] if state == 'ready' else [_manual(definition)]
         if automatic and managed and state != 'ready':
@@ -374,11 +380,17 @@ def approval_scope(request: ModulePlanRequest, environment: ModuleEnvironment) -
     artifact_digest = hashlib.sha256(manifest.read_bytes()).hexdigest() if manifest.is_file() and manifest.stat().st_size <= 200000 else 'unavailable'
     music_manifest = Path(__file__).parent / 'assets/music-models.json'
     music_digest = hashlib.sha256(music_manifest.read_bytes()).hexdigest() if music_manifest.is_file() and music_manifest.stat().st_size <= 200000 else 'unavailable'
+    from . import module_ace_music
+    ace_model_manifest = module_ace_music.manifest_path()
+    ace_manifest_digest = hashlib.sha256(ace_model_manifest.read_bytes()).hexdigest() if ace_model_manifest.is_file() and ace_model_manifest.stat().st_size <= 200000 else 'unavailable'
+    ace_patch_digest = hashlib.sha256(''.join(sorted(f'{name}:{digest}' for name, digest in module_ace_music.PATCHES.items())).encode()).hexdigest()
     canonical = {'catalog': CATALOG_VERSION, 'platform': platform_key(environment), 'root': str(environment.root),
         'features': request.features, 'download_models': request.download_models, 'manifest': artifact_digest,
         'music_manifest': music_digest,
         'native_model_adapter': native_model_manifest_hash(),
         'ace_models': {name: os.environ.get(name, default).strip() or default for name, default in (('ACE_STEP_DIT_MODEL', 'acestep-v15-turbo'), ('ACE_STEP_LM_MODEL', 'acestep-5Hz-lm-1.7B'))} if 'ace_step' in request.features else {},
+        'ace_music_manifest': ace_manifest_digest if 'ace_music' in request.features else None,
+        'ace_music_patches': ace_patch_digest if 'ace_music' in request.features else None,
         'source_pins': {identifier: pin.commit for identifier, pin in SOURCE_PINS.items()},
         'licenses': {identifier: [declaration.model_dump(mode='json') for declaration in declarations(identifier)]
             for identifier in expanded_features(request.features)},
@@ -425,6 +437,16 @@ def _download_bytes(identifier: ModuleId, environment: ModuleEnvironment, downlo
     if identifier in AUTOMATIC_MUSIC_MODELS:
         from .module_music_models import model_download_bytes
         return model_download_bytes(environment, identifier) if download_models else 0
+    if identifier == 'ace_music':
+        from . import module_ace_music
+        if not download_models:
+            return 0
+        if module_ace_music.weights_ready(environment):
+            return 0
+        try:
+            return module_ace_music.load_model_manifest().total_bytes
+        except ValueError:
+            return None
     if identifier == 'media':
         media = assets.ffmpeg.assets.get(key)
         return media.bytes + (media.ffprobe.bytes if media.ffprobe is not None else 0) if media is not None else None
@@ -486,7 +508,7 @@ async def plan(request: ModulePlanRequest, environment: ModuleEnvironment | None
             operation = 'verify'
         else:
             operation = 'install' if module.automation == 'automatic' else 'manual'
-        size = _download_bytes(identifier, env, request.download_models) if operation == 'install' or operation == 'verify' and (identifier in AUTOMATIC_MUSIC_MODELS or identifier == 'music_beats' or identifier == 'yue2' and request.download_models) else 0
+        size = _download_bytes(identifier, env, request.download_models) if operation == 'install' or operation == 'verify' and (identifier in AUTOMATIC_MUSIC_MODELS or identifier == 'music_beats' or identifier == 'ace_music' or identifier == 'yue2' and request.download_models) else 0
         detail = 'Already installed. Reuse existing components without running their installer.' if operation == 'reuse' else 'Reinstall isolated Python dependencies. Existing source, model files and user data are preserved.' if identifier in request.reinstall else DEFINITIONS[identifier].guidance
         steps.append(ModulePlanStep(module_id=identifier, name=module.name, operation=operation,
             estimated_download_bytes=size, detail=detail, actions=[] if operation == 'reuse' else module.actions, licenses=module.licenses))

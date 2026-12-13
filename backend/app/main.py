@@ -89,7 +89,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         await song_sources.recover()
         await cloud_music.recover()
         await local_music.recover()
-        ace_music_jobs.recover()
+        await ace_music_jobs.recover()
         await stable_lora.recover()
         await music_training.recover()
         await training_captions.recover()

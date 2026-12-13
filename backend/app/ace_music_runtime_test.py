@@ -20,6 +20,7 @@ from app.ace_music_runtime import (
     build_run_command,
     build_serve_command,
     build_service_env,
+    build_stop_command,
     parse_upstream_result,
     parse_upstream_status,
     resolve_seed,
@@ -64,19 +65,21 @@ class BuildServeCommandTest(unittest.TestCase):
                 models_dir=root / 'models',
             )
             scratch = AceMusicJobScratch.create(base=root)
-            command = build_serve_command(paths, 23765, scratch)
+            command = build_serve_command(paths, scratch)
             self.assertEqual(command[0], str(paths.binary))
             self.assertEqual(command[1], 'serve')
             self.assertIn('--port', command)
-            self.assertIn('23765', command)
+            # Port 0: the OS picks the private loopback port; the service
+            # announces the actual address instead of a guessed fixed one.
+            self.assertEqual(command[command.index('--port') + 1], '0')
             self.assertIn('--backend', command)
             self.assertIn(RUNTIME_BACKEND, command)
             self.assertIn('--lm-backend', command)
             self.assertIn(RUNTIME_LM_BACKEND, command)
             self.assertIn('--bits', command)
             self.assertIn(RUNTIME_BITS, command)
-            self.assertIn('--concurrency', command)
-            self.assertIn(str(RUNTIME_CONCURRENCY), command)
+            # Upstream service_options() has no --concurrency; only `run` defines it.
+            self.assertNotIn('--concurrency', command)
             scratch.cleanup()
 
 
@@ -92,7 +95,7 @@ class BuildRunCommandTest(unittest.TestCase):
             )
             scratch = AceMusicJobScratch.create(base=root)
             request = AceMusicRequest(engine='ace_music', prompt='A test song')
-            command = build_run_command(paths, scratch, request, resolved_seed=42, port=23765, output=scratch.pending_wav)
+            command = build_run_command(paths, scratch, request, resolved_seed=42, output=scratch.pending_wav)
             self.assertEqual(command[0], str(paths.binary))
             self.assertEqual(command[1], 'run')
             self.assertIn('--lyrics-file', command)
@@ -102,6 +105,9 @@ class BuildRunCommandTest(unittest.TestCase):
             self.assertIn('wav', command)
             self.assertIn('--json', command)
             self.assertIn('--quiet', command)
+            # Concurrency is a run-only flag and appears exactly once.
+            self.assertEqual(command.count('--concurrency'), 1)
+            self.assertEqual(command[command.index('--concurrency') + 1], str(RUNTIME_CONCURRENCY))
             # Final separator and prompt
             self.assertIn('--', command)
             self.assertEqual(command[-1], 'A test song')
@@ -118,7 +124,7 @@ class BuildRunCommandTest(unittest.TestCase):
             )
             scratch = AceMusicJobScratch.create(base=root)
             request = AceMusicRequest(engine='ace_music', prompt='Test', duration_seconds=120)
-            command = build_run_command(paths, scratch, request, resolved_seed=1, port=23765, output=scratch.pending_wav)
+            command = build_run_command(paths, scratch, request, resolved_seed=1, output=scratch.pending_wav)
             self.assertIn('--duration', command)
             self.assertIn('120', command)
             scratch.cleanup()
@@ -134,7 +140,7 @@ class BuildRunCommandTest(unittest.TestCase):
             )
             scratch = AceMusicJobScratch.create(base=root)
             request = AceMusicRequest(engine='ace_music', prompt='Test')
-            command = build_run_command(paths, scratch, request, resolved_seed=1, port=23765, output=scratch.pending_wav)
+            command = build_run_command(paths, scratch, request, resolved_seed=1, output=scratch.pending_wav)
             self.assertNotIn('--duration', command)
             scratch.cleanup()
 
@@ -150,13 +156,30 @@ class BuildRunCommandTest(unittest.TestCase):
             )
             scratch = AceMusicJobScratch.create(base=root)
             request = AceMusicRequest(engine='ace_music', prompt='--seed 999')
-            command = build_run_command(paths, scratch, request, resolved_seed=42, port=23765, output=scratch.pending_wav)
+            command = build_run_command(paths, scratch, request, resolved_seed=42, output=scratch.pending_wav)
             separator_index = command.index('--')
             # Everything after -- is the prompt, not options
             self.assertEqual(command[separator_index + 1], '--seed 999')
             # The real seed option comes before the separator
             seed_index = command.index('--seed')
             self.assertLess(seed_index, separator_index)
+            scratch.cleanup()
+
+    def test_prompt_with_flags_quotes_and_unicode_stays_one_argument(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = AceMusicRuntimePaths(
+                engine_root=root,
+                binary=root / 'target' / 'release' / 'acemusic',
+                python=root / '.venv' / 'bin' / 'python',
+                models_dir=root / 'models',
+            )
+            scratch = AceMusicJobScratch.create(base=root)
+            prompt = "--quiet \"quoted\" 'single' 清晨的光 $(whoami) `id`"
+            request = AceMusicRequest(engine='ace_music', prompt=prompt)
+            command = build_run_command(paths, scratch, request, resolved_seed=7, output=scratch.pending_wav)
+            separator_index = command.index('--')
+            self.assertEqual(command[separator_index + 1:], [prompt])
             scratch.cleanup()
 
 
@@ -171,8 +194,9 @@ class BuildServiceEnvTest(unittest.TestCase):
                 models_dir=root / 'models',
             )
             scratch = AceMusicJobScratch.create(base=root)
-            env = build_service_env(paths, scratch, 23765)
-            self.assertEqual(env['ACEMUSIC_HOST'], 'http://127.0.0.1:23765')
+            env = build_service_env(paths, scratch, 'ab' + '0' * 30, root / 'executor-worker.json')
+            # Service launch carries no host: --port 0 + private announcement.
+            self.assertNotIn('ACEMUSIC_HOST', env)
             self.assertEqual(env['OPENFABRIC_ACEMUSIC_NO_AUTOSTART'], '1')
             self.assertEqual(env['HF_HUB_OFFLINE'], '1')
             self.assertEqual(env['TRANSFORMERS_OFFLINE'], '1')
@@ -194,7 +218,7 @@ class BuildServiceEnvTest(unittest.TestCase):
             )
             scratch = AceMusicJobScratch.create(base=root)
             with patch.dict(os.environ, {'ACEMUSIC_OLD_VAR': 'should_be_removed'}):
-                env = build_service_env(paths, scratch, 23765)
+                env = build_service_env(paths, scratch, 'ab' + '0' * 30, root / 'executor-worker.json')
             self.assertNotIn('ACEMUSIC_OLD_VAR', env)
             scratch.cleanup()
 
@@ -209,7 +233,7 @@ class BuildServiceEnvTest(unittest.TestCase):
             )
             scratch = AceMusicJobScratch.create(base=root)
             with patch.dict(os.environ, {'HF_TOKEN': 'secret', 'HTTP_PROXY': 'http://proxy'}):
-                env = build_service_env(paths, scratch, 23765)
+                env = build_service_env(paths, scratch, 'ab' + '0' * 30, root / 'executor-worker.json')
             self.assertNotIn('HF_TOKEN', env)
             self.assertNotIn('HTTP_PROXY', env)
             scratch.cleanup()
@@ -233,35 +257,40 @@ class WriteLyricsFileTest(unittest.TestCase):
             scratch.cleanup()
 
 
+def _golden_result_bytes(output: Path, **overrides: object) -> bytes:
+    """Upstream-shaped run result from Compatibility.test_run_modes.json at the pin."""
+    data: dict[str, object] = {
+        'id': 'c' * 32,
+        'title': 'Morning light',
+        'seconds': 30.0,
+        'file': str(output),
+        'format': 'wav',
+        'plan': {'bpm': 96, 'keyscale': 'C major', 'timesignature': 4, 'duration': 30},
+        'seed': 42,
+        'score_file': str(output.with_suffix('.abc')),
+        'score_format': 'abc',
+    }
+    data.update(overrides)
+    return json.dumps(data).encode()
+
+
 class ParseUpstreamResultTest(unittest.TestCase):
-    def test_parses_valid_result(self) -> None:
+    def test_parses_upstream_style_result(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp) / 'output.wav'
             output.write_bytes(b'RIFF....WAVE')
-            raw = json.dumps({
-                'id': 'a' * 32,
-                'title': 'Test Song',
-                'seconds': 120.5,
-                'file': str(output),
-                'format': 'wav',
-                'seed': 42,
-            }).encode()
-            result = parse_upstream_result(raw, output, 42)
-            self.assertEqual(result.title, 'Test Song')
+            result = parse_upstream_result(_golden_result_bytes(output), output, 42)
+            self.assertEqual(result.title, 'Morning light')
             self.assertEqual(result.seed, 42)
+            assert result.plan is not None
+            self.assertEqual(result.plan.bpm, 96)
+            self.assertEqual(result.score_format, 'abc')
 
     def test_rejects_wrong_seed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp) / 'output.wav'
             output.write_bytes(b'RIFF....WAVE')
-            raw = json.dumps({
-                'id': 'a' * 32,
-                'title': 'Test',
-                'seconds': 60.0,
-                'file': str(output),
-                'format': 'wav',
-                'seed': 99,
-            }).encode()
+            raw = _golden_result_bytes(output, seed=99)
             with self.assertRaises(AceMusicError) as ctx:
                 parse_upstream_result(raw, output, 42)
             self.assertEqual(ctx.exception.code, 'ace_music_invalid_result')
@@ -270,14 +299,55 @@ class ParseUpstreamResultTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp) / 'output.wav'
             other = Path(tmp) / 'other.wav'
-            raw = json.dumps({
-                'id': 'a' * 32,
-                'title': 'Test',
-                'seconds': 60.0,
-                'file': str(other),
-                'format': 'wav',
-                'seed': 42,
-            }).encode()
+            other.write_bytes(b'RIFF....WAVE')
+            raw = _golden_result_bytes(other)
+            with self.assertRaises(AceMusicError) as ctx:
+                parse_upstream_result(raw, output, 42)
+            self.assertEqual(ctx.exception.code, 'ace_music_invalid_result')
+
+    def test_rejects_relative_reported_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / 'output.wav'
+            output.write_bytes(b'RIFF....WAVE')
+            raw = _golden_result_bytes(output, file='output.wav')
+            with self.assertRaises(AceMusicError) as ctx:
+                parse_upstream_result(raw, output, 42)
+            self.assertEqual(ctx.exception.code, 'ace_music_invalid_result')
+
+    def test_rejects_missing_expected_output_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / 'output.wav'
+            raw = _golden_result_bytes(output)
+            with self.assertRaises(AceMusicError) as ctx:
+                parse_upstream_result(raw, output, 42)
+            self.assertEqual(ctx.exception.code, 'ace_music_invalid_result')
+
+    def test_rejects_symlinked_expected_output(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            real = root / 'real.wav'
+            real.write_bytes(b'RIFF....WAVE')
+            output = root / 'output.wav'
+            output.symlink_to(real)
+            raw = _golden_result_bytes(output)
+            with self.assertRaises(AceMusicError) as ctx:
+                parse_upstream_result(raw, output, 42)
+            self.assertEqual(ctx.exception.code, 'ace_music_invalid_result')
+
+    def test_rejects_nonfinite_seconds(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / 'output.wav'
+            output.write_bytes(b'RIFF....WAVE')
+            raw = _golden_result_bytes(output).replace(b'"seconds": 30.0', b'"seconds": Infinity')
+            with self.assertRaises(AceMusicError) as ctx:
+                parse_upstream_result(raw, output, 42)
+            self.assertEqual(ctx.exception.code, 'ace_music_invalid_result')
+
+    def test_rejects_seconds_above_bound(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / 'output.wav'
+            output.write_bytes(b'RIFF....WAVE')
+            raw = _golden_result_bytes(output, seconds=600.5)
             with self.assertRaises(AceMusicError) as ctx:
                 parse_upstream_result(raw, output, 42)
             self.assertEqual(ctx.exception.code, 'ace_music_invalid_result')
@@ -288,6 +358,12 @@ class ParseUpstreamResultTest(unittest.TestCase):
             with self.assertRaises(AceMusicError):
                 parse_upstream_result(b'not json', output, 42)
 
+    def test_rejects_invalid_utf8(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / 'output.wav'
+            with self.assertRaises(AceMusicError):
+                parse_upstream_result(b'{"title": "\xff\xfe"}', output, 42)
+
     def test_rejects_oversized_output(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp) / 'output.wav'
@@ -297,19 +373,40 @@ class ParseUpstreamResultTest(unittest.TestCase):
 
 
 class ParseUpstreamStatusTest(unittest.TestCase):
-    def test_parses_valid_status(self) -> None:
-        raw = json.dumps({'running': True, 'readiness': 'ready'}).encode()
+    def test_parses_not_running_shape(self) -> None:
+        raw = json.dumps({'running': False, 'host': 'http://127.0.0.1:12345'}).encode()
         status = parse_upstream_status(raw)
-        self.assertIsNotNone(status)
+        self.assertFalse(status.running)
+        self.assertIsNone(status.readiness)
+
+    def test_parses_running_shape(self) -> None:
+        raw = json.dumps({
+            'running': True, 'host': 'http://127.0.0.1:12345', 'readiness': 'ready',
+            'language_model': 'mlx', 'precision': 4, 'audio': 'mlx', 'device': 'gpu',
+            'sheetsage2': False, 'busy': False,
+            'generating': [{'id': 'a' * 32, 'title': 'Morning light', 'status': 'complete'}],
+        }).encode()
+        status = parse_upstream_status(raw)
         self.assertTrue(status.running)
         self.assertEqual(status.readiness, 'ready')
+        self.assertEqual(status.precision, 4)
+        self.assertEqual(status.language_model, 'mlx')
+        self.assertEqual(status.audio, 'mlx')
 
-    def test_returns_none_on_malformed(self) -> None:
-        self.assertIsNone(parse_upstream_status(b'not json'))
+    def test_invalid_json_raises_distinguishable_error(self) -> None:
+        with self.assertRaises(AceMusicError) as ctx:
+            parse_upstream_status(b'not json')
+        self.assertEqual(ctx.exception.code, 'ace_music_invalid_status')
 
-    def test_returns_none_on_oversized(self) -> None:
-        raw = b'x' * (256 * 1024 + 1)
-        self.assertIsNone(parse_upstream_status(raw))
+    def test_oversized_raises(self) -> None:
+        with self.assertRaises(AceMusicError) as ctx:
+            parse_upstream_status(b'x' * (256 * 1024 + 1))
+        self.assertEqual(ctx.exception.code, 'ace_music_invalid_status')
+
+    def test_invalid_shape_raises(self) -> None:
+        # Invented field names must not parse into a legitimate state.
+        with self.assertRaises(AceMusicError):
+            parse_upstream_status(json.dumps({'running': True, 'host': 'h', 'lm_backend': 'x'}).encode())
 
 
 class ResolveSeedTest(unittest.TestCase):
@@ -333,6 +430,278 @@ class PinsTest(unittest.TestCase):
     def test_source_commit_recorded(self) -> None:
         self.assertEqual(len(ACE_MUSIC_SOURCE_COMMIT), 40)
         self.assertTrue(all(c in '0123456789abcdef' for c in ACE_MUSIC_SOURCE_COMMIT))
+
+
+# ---------------------------------------------------------------------------
+# T03: stop command, executor ownership receipt, bounded diagnostic drains
+# ---------------------------------------------------------------------------
+
+class BuildStopCommandTest(unittest.TestCase):
+    def test_builds_pinned_service_stop(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = AceMusicRuntimePaths(
+                engine_root=root,
+                binary=root / 'target' / 'release' / 'acemusic',
+                python=root / '.venv' / 'bin' / 'python',
+                models_dir=root / 'models',
+            )
+            self.assertEqual(
+                build_stop_command(paths),
+                [str(paths.binary), 'service', 'stop', '--json', '--quiet'],
+            )
+
+
+class ServiceEnvOwnershipTest(unittest.TestCase):
+    def _paths(self, root: Path) -> AceMusicRuntimePaths:
+        return AceMusicRuntimePaths(
+            engine_root=root,
+            binary=root / 'target' / 'release' / 'acemusic',
+            python=root / '.venv' / 'bin' / 'python',
+            models_dir=root / 'models',
+        )
+
+    def test_sets_executor_ownership_env(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = self._paths(root)
+            scratch = AceMusicJobScratch.create(base=root)
+            receipt = root / 'executor-worker.json'
+            env = build_service_env(paths, scratch, 'ab' + '0' * 30, receipt)
+            self.assertEqual(env['ACEMUSIC_OWNERSHIP_RECEIPT'], str(receipt))
+            self.assertEqual(env['ACEMUSIC_OWNERSHIP_TOKEN'], 'ab' + '0' * 30)
+            scratch.cleanup()
+
+    def test_rejects_invalid_job_token(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = self._paths(root)
+            scratch = AceMusicJobScratch.create(base=root)
+            with self.assertRaises(ValueError):
+                build_service_env(paths, scratch, 'not-a-token', root / 'r.json')
+            scratch.cleanup()
+
+
+class ParseExecutorReceiptTest(unittest.TestCase):
+    def test_valid_receipt(self) -> None:
+        from app.ace_music_runtime import parse_executor_receipt
+        raw = json.dumps({'pid': 4242, 'pgid': 4242, 'supervisor_pid': 4141,
+                          'token': 'ab' + '0' * 30}).encode()
+        proof = parse_executor_receipt(raw, 'ab' + '0' * 30, 4141)
+        self.assertEqual(proof.pid, 4242)
+        self.assertEqual(proof.pgid, 4242)
+        self.assertEqual(proof.supervisor_pid, 4141)
+
+    def test_wrong_token_rejected(self) -> None:
+        from app.ace_music_runtime import parse_executor_receipt
+        raw = json.dumps({'pid': 1, 'pgid': 1, 'supervisor_pid': 2,
+                          'token': 'cd' + '1' * 30}).encode()
+        with self.assertRaises(AceMusicError) as ctx:
+            parse_executor_receipt(raw, 'ab' + '0' * 30, 2)
+        self.assertEqual(ctx.exception.code, 'ace_music_worker_unverified')
+
+    def test_wrong_supervisor_rejected(self) -> None:
+        from app.ace_music_runtime import parse_executor_receipt
+        raw = json.dumps({'pid': 1, 'pgid': 1, 'supervisor_pid': 999,
+                          'token': 'ab' + '0' * 30}).encode()
+        with self.assertRaises(AceMusicError):
+            parse_executor_receipt(raw, 'ab' + '0' * 30, 2)
+
+    def test_malformed_receipt_rejected(self) -> None:
+        from app.ace_music_runtime import parse_executor_receipt
+        with self.assertRaises(AceMusicError):
+            parse_executor_receipt(b'not json', 'ab' + '0' * 30, 1)
+
+
+class DrainBoundedLogTest(unittest.TestCase):
+    def test_writes_up_to_cap_then_keeps_draining(self) -> None:
+        import asyncio
+
+        from app.ace_music_runtime import drain_bounded_log
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'drain.log'
+
+            async def go() -> None:
+                reader = asyncio.StreamReader()
+                reader.feed_data(b'x' * 100)
+                reader.feed_data(b'y' * 100)
+                reader.feed_eof()
+                await drain_bounded_log(reader, path, 150)
+
+            asyncio.run(go())
+            self.assertEqual(path.read_bytes(), b'x' * 100 + b'y' * 50)
+
+    def test_none_stream_is_noop(self) -> None:
+        import asyncio
+
+        from app.ace_music_runtime import drain_bounded_log
+        asyncio.run(drain_bounded_log(None, Path('/tmp/never.log'), 10))
+
+
+# ---------------------------------------------------------------------------
+# T04: private announcement, readiness classification, command env
+# ---------------------------------------------------------------------------
+
+from app.ace_music_contracts import (  # noqa: E402
+    AceMusicServiceAnnouncement,
+    AceMusicUpstreamStatus,
+)
+from app.ace_music_runtime import (  # noqa: E402
+    build_command_env,
+    classify_readiness,
+    parse_service_announcement,
+    read_service_announcement,
+    validated_runtime_settings,
+)
+
+
+class ParseAnnouncementTest(unittest.TestCase):
+    def test_valid_announcement(self) -> None:
+        raw = json.dumps({'url': 'http://127.0.0.1:51234', 'port': 51234, 'pid': 42}).encode()
+        announcement = parse_service_announcement(raw)
+        self.assertEqual(announcement.port, 51234)
+        self.assertEqual(announcement.pid, 42)
+
+    def _rejects(self, data: dict[str, object]) -> None:
+        with self.assertRaises(AceMusicError):
+            parse_service_announcement(json.dumps(data).encode())
+
+    def test_rejects_bad_urls(self) -> None:
+        self._rejects({'url': 'https://127.0.0.1:1', 'port': 1, 'pid': 1})
+        self._rejects({'url': 'http://0.0.0.0:1', 'port': 1, 'pid': 1})
+        self._rejects({'url': 'http://user:pw@127.0.0.1:1', 'port': 1, 'pid': 1})
+        self._rejects({'url': 'http://127.0.0.1:1?x=1', 'port': 1, 'pid': 1})
+        self._rejects({'url': 'http://127.0.0.1:1#f', 'port': 1, 'pid': 1})
+        self._rejects({'url': 'http://127.0.0.1:1/extra', 'port': 1, 'pid': 1})
+
+    def test_rejects_port_mismatch(self) -> None:
+        self._rejects({'url': 'http://127.0.0.1:2', 'port': 3, 'pid': 1})
+
+    def test_rejects_malformed_and_extra_fields(self) -> None:
+        with self.assertRaises(AceMusicError):
+            parse_service_announcement(b'{not json')
+        self._rejects({'url': 'http://127.0.0.1:1', 'port': 1, 'pid': 1, 'extra': True})
+        self._rejects({'url': 'http://127.0.0.1:1', 'port': 0, 'pid': 1})
+        self._rejects({'url': 'http://127.0.0.1:1', 'port': 1, 'pid': 0})
+
+    def test_rejects_oversized(self) -> None:
+        raw = json.dumps({'url': 'http://127.0.0.1:1', 'port': 1,
+                          'pid': 1, 'pad': 'x' * 20000}).encode()
+        with self.assertRaises(AceMusicError):
+            parse_service_announcement(raw)
+
+
+class ReadAnnouncementTest(unittest.TestCase):
+    def test_missing_returns_none(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertIsNone(read_service_announcement(Path(tmp)))
+
+    def test_valid_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / 'acemusic'
+            config.mkdir()
+            (config / 'service.json').write_text(
+                json.dumps({'url': 'http://127.0.0.1:9', 'port': 9, 'pid': 3}))
+            announcement = read_service_announcement(Path(tmp))
+            assert announcement is not None
+            self.assertEqual(announcement.pid, 3)
+
+    def test_symlink_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / 'acemusic'
+            config.mkdir()
+            outside = Path(tmp) / 'outside.json'
+            outside.write_text(json.dumps({'url': 'http://127.0.0.1:9', 'port': 9, 'pid': 3}))
+            (config / 'service.json').symlink_to(outside)
+            with self.assertRaises(AceMusicError):
+                read_service_announcement(Path(tmp))
+
+    def test_malformed_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / 'acemusic'
+            config.mkdir()
+            (config / 'service.json').write_text('nope{')
+            with self.assertRaises(AceMusicError):
+                read_service_announcement(Path(tmp))
+
+
+class ClassifyReadinessTest(unittest.TestCase):
+    def _announced(self) -> AceMusicServiceAnnouncement:
+        return AceMusicServiceAnnouncement(url='http://127.0.0.1:9', port=9, pid=3)
+
+    def _status(self, **overrides: object) -> AceMusicUpstreamStatus:
+        data: dict[str, object] = {
+            'running': True, 'host': 'http://127.0.0.1:9', 'readiness': 'ready',
+            'language_model': 'mlx', 'precision': 4, 'audio': 'mlx',
+            'device': 'cpu', 'generating': [],
+        }
+        data.update(overrides)
+        return AceMusicUpstreamStatus.model_validate(data)
+
+    def test_ready(self) -> None:
+        self.assertEqual(classify_readiness(self._status(), self._announced()), 'ready')
+
+    def test_warming_states_wait(self) -> None:
+        for readiness in ('warming', 'cold', 'loading', None):
+            status = self._status(readiness=readiness, language_model=None,
+                                  precision=None, audio=None, generating=None)
+            self.assertEqual(classify_readiness(status, self._announced()), 'warming')
+
+    def test_failed_state_fails(self) -> None:
+        with self.assertRaises(AceMusicError):
+            classify_readiness(self._status(readiness='failed'), self._announced())
+
+    def test_not_running_fails(self) -> None:
+        status = AceMusicUpstreamStatus.model_validate(
+            {'running': False, 'host': 'http://127.0.0.1:9'})
+        with self.assertRaises(AceMusicError):
+            classify_readiness(status, self._announced())
+
+    def test_host_mismatch_is_not_ours(self) -> None:
+        with self.assertRaises(AceMusicError) as ctx:
+            classify_readiness(self._status(host='http://127.0.0.1:77'), self._announced())
+        self.assertEqual(ctx.exception.code, 'ace_music_worker_unverified')
+
+    def test_unexpected_generating_is_not_ours(self) -> None:
+        with self.assertRaises(AceMusicError):
+            classify_readiness(self._status(generating=[{'id': 'a' * 32, 'title': 'x',
+                                                         'status': 'generating'}]),
+                               self._announced())
+
+    def test_wrong_backend_or_precision_fails(self) -> None:
+        with self.assertRaises(AceMusicError) as ctx:
+            classify_readiness(self._status(precision=8), self._announced())
+        self.assertEqual(ctx.exception.code, 'ace_music_runtime_unsupported')
+        with self.assertRaises(AceMusicError):
+            classify_readiness(self._status(language_model='cpu'), self._announced())
+
+    def test_validated_settings_match_profile(self) -> None:
+        settings = validated_runtime_settings()
+        self.assertEqual(settings.precision, 4)
+        self.assertEqual(settings.language_model, 'mlx')
+        self.assertEqual(settings.audio, 'mlx')
+
+
+class BuildCommandEnvTest(unittest.TestCase):
+    def test_pins_verified_host(self) -> None:
+        env = build_command_env({'A': '1'}, 'http://127.0.0.1:9')
+        self.assertEqual(env['ACEMUSIC_HOST'], 'http://127.0.0.1:9')
+        self.assertEqual(env['A'], '1')
+
+    def test_service_env_has_no_host(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = AceMusicRuntimePaths(
+                engine_root=root,
+                binary=root / 'target' / 'release' / 'acemusic',
+                python=root / '.venv' / 'bin' / 'python',
+                models_dir=root / 'models',
+            )
+            scratch = AceMusicJobScratch.create(base=root)
+            env = build_service_env(paths, scratch, 'ab' + '0' * 30, root / 'r.json')
+            self.assertNotIn('ACEMUSIC_HOST', env)
+            scratch.cleanup()
 
 
 if __name__ == '__main__':

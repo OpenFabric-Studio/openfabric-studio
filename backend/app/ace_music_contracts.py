@@ -1,6 +1,7 @@
 """Bounded ACE Music V1 Flash requests, jobs and engine status."""
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -53,6 +54,29 @@ class AceMusicEngineStatus(Contract):
     terms_allowed: bool = False
 
 
+class AceMusicServiceAnnouncement(Contract):
+    """Bounded ``{url, port, pid}`` file a private service announces on port 0.
+
+    The upstream foreground service binds ``127.0.0.1`` with port 0, then
+    announces the actual address under ``$XDG_CONFIG_HOME/acemusic/service.json``.
+    A valid-looking file is necessary but never sufficient: the port, pid, and
+    subsequent ``ps`` probe must all match the owned service.
+    """
+    model_config = ConfigDict(extra='forbid', allow_inf_nan=False)
+    url: str = Field(min_length=1, max_length=256)
+    port: int = Field(ge=1, le=65535, strict=True)
+    pid: int = Field(ge=1, strict=True)
+
+
+class AceMusicRuntimeSettings(Contract):
+    """Runtime settings actually validated from a ready private service."""
+    model_config = ConfigDict(extra='forbid')
+    backend: str = Field(min_length=1, max_length=40)
+    language_model: str = Field(min_length=1, max_length=40)
+    audio: str = Field(min_length=1, max_length=40)
+    precision: int = Field(ge=1, le=64, strict=True)
+
+
 class AceMusicJob(Contract):
     id: str = Field(pattern=r'^[0-9a-f]{32}$')
     status: AceMusicJobStatus
@@ -64,6 +88,10 @@ class AceMusicJob(Contract):
     track: SavedTrack | None = None
     error_code: str | None = Field(default=None, max_length=80)
     actual_duration_seconds: float | None = None
+    runtime_settings: AceMusicRuntimeSettings | None = None
+    # Durable cleanup/ownership quarantine is read from the database, never
+    # from the stored payload, so the UI can distinguish it from a failure.
+    quarantined: bool = False
 
 
 class AceMusicJobs(Contract):
@@ -71,28 +99,75 @@ class AceMusicJobs(Contract):
     history_incomplete: bool = False
 
 
+class AceMusicPlan(Contract):
+    """Plan metadata inside an ``acemusic run --json`` result.
+
+    Field names and numeric types mirror upstream
+    ``src/tests/cli/golden/Compatibility.test_run_modes.json`` at the pinned
+    commit; unknown plan keys are contract violations, not silent metadata.
+    """
+    model_config = ConfigDict(extra='forbid', allow_inf_nan=False)
+    bpm: int = Field(ge=1, le=1000, strict=True)
+    keyscale: str = Field(min_length=1, max_length=64)
+    timesignature: int = Field(ge=1, le=64, strict=True)
+    duration: float = Field(gt=0, le=600.25)
+
+
 class AceMusicUpstreamResult(Contract):
-    """Typed boundary for the acemusic run --json output."""
+    """Typed boundary for the acemusic run --json output.
+
+    Shape mirrors upstream ``Compatibility.test_run_modes.json`` at the pinned
+    commit. ``score_file``/``score_format`` are documented optional score
+    export metadata; OpenFabric never opens, imports or serves those paths.
+    """
     model_config = ConfigDict(extra='forbid', allow_inf_nan=False)
     id: str = Field(pattern=r'^[0-9a-f]{32}$')
     title: str = Field(max_length=500)
-    seconds: float = Field(gt=0)
-    file: str = Field(min_length=1)
+    # The 600 s ceiling plus the documented 0.25 s rounding tolerance used by
+    # the audio cross-check; actual sample validation enforces the hard bound.
+    seconds: float = Field(gt=0, le=600.25)
+    file: str = Field(min_length=1, max_length=4096)
     format: Literal['wav']
-    seed: int = Field(ge=0, le=2147483647)
-    plan: dict[str, str] | None = None
+    seed: int = Field(ge=0, le=2147483647, strict=True)
+    plan: AceMusicPlan | None = None
+    score_file: str | None = Field(default=None, max_length=4096)
+    score_format: Literal['abc', 'midi', 'musicxml'] | None = None
+
+    @model_validator(mode='after')
+    def validate_file_absolute(self) -> Self:
+        if not Path(self.file).is_absolute():
+            raise ValueError('ace_music_result_path_not_absolute')
+        return self
+
+
+class AceMusicGeneratingSong(Contract):
+    """One entry of the ``generating`` list in an ``acemusic ps`` response."""
+    model_config = ConfigDict(extra='forbid', allow_inf_nan=False)
+    id: str = Field(pattern=r'^[0-9a-f]{32}$')
+    title: str = Field(max_length=500)
+    status: str = Field(min_length=1, max_length=40)
 
 
 class AceMusicUpstreamStatus(Contract):
-    """Typed boundary for acemusic ps --json output."""
+    """Typed boundary for ``acemusic ps --json`` output.
+
+    Mirrors upstream ``Compatibility.test_controls.json`` and
+    ``client/service_control.rs`` at the pinned commit. The not-running form
+    carries only ``running`` and ``host``; the running form adds readiness and
+    backend fields that may be null while the service warms up. Missing or
+    unknown readiness is "not ready", enforced by the caller.
+    """
     model_config = ConfigDict(extra='forbid', allow_inf_nan=False)
     running: bool
-    readiness: str
-    backend: str | None = None
-    lm_backend: str | None = None
-    precision: str | None = None
-    device: str | None = None
-    concurrency: int | None = None
+    host: str = Field(min_length=1, max_length=256)
+    readiness: str | None = Field(default=None, max_length=40)
+    language_model: str | None = Field(default=None, max_length=40)
+    precision: int | None = Field(default=None, ge=1, le=64, strict=True)
+    audio: str | None = Field(default=None, max_length=40)
+    device: str | None = Field(default=None, max_length=40)
+    sheetsage2: bool | None = None
+    busy: bool | None = None
+    generating: list[AceMusicGeneratingSong] | None = Field(default=None, max_length=64)
 
 
 ACE_MUSIC_CLIENT_MODELS: list[type[BaseModel]] = [

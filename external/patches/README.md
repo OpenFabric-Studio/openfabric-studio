@@ -165,3 +165,17 @@ regenerate the corresponding patch with:
 ```sh
 git diff <base-commit> HEAD -- . ':(exclude)web-ui' > external/patches/<name>.patch
 ```
+
+## ace-music-no-autostart.patch / ace-music-ownership-receipt.patch
+
+- Upstream: https://github.com/ACE-Music/ACE-Music-V1-Flash
+- Base commit: `bcd16f844619e1e64dbceabc0e8018a17cb61d8d`
+- License: Apache-2.0 (upstream); OpenFabric modifications are local patches.
+- `ace-music-no-autostart.patch` refuses unmanaged background daemon autostart
+  when `OPENFABRIC_ACEMUSIC_NO_AUTOSTART=1`; the orchestrator owns the service
+  lifecycle (T01/T07).
+- `ace-music-ownership-receipt.patch` adds a bounded executor ownership receipt
+  so the service owner can prove the dedicated process group exited (T03).
+- Both patches are mandatory for managed installs. The installer verifies their
+  SHA-256 digests, uses `git apply --check` before applying, and detects an
+  already-applied state instead of applying twice.

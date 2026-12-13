@@ -243,6 +243,8 @@ async def _transcribe(identifier: str, snapshot: PassageSnapshot, workspace: Pat
     wav, output = workspace / "input.wav", workspace / "transcript"
     await _run_tool(identifier, [ffmpeg, "-nostdin", "-v", "error", "-y", "-protocol_whitelist", "file,pipe",
         "-format_whitelist", "wav", "-i", str(snapshot.audio_path), "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(wav)], workspace, 120)
+    from .resource_admission import require_accelerator_available
+    require_accelerator_available()
     async with gpu_lock:
         await _run_tool(identifier, [binary, "-m", str(model), "-f", str(wav), "-otxt", "-of", str(output), "-l", snapshot.language or "auto"], workspace, 900)
     transcript = output.with_suffix(".txt")
