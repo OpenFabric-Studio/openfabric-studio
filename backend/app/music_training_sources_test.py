@@ -38,6 +38,27 @@ class MusicTrainingSourcesTests(unittest.TestCase):
             source_path(selected, prefix='music_training')
         self.assertEqual(unsupported.exception.code, 'music_training_dataset_invalid')
 
+    def test_ace_music_output_is_rejected_as_training_source(self) -> None:
+        selected = MusicLoraSource(track_id=7)
+        row = {'model': 'ace_music', 'audio_path': '/nonexistent/track.wav'}
+        with patch('app.music_training_sources.db.get_track', return_value=row):
+            with self.assertRaises(MusicLoraError) as restricted:
+                source_path(selected, prefix='music_training')
+        self.assertEqual(restricted.exception.code, 'music_training_track_license_restricted')
+        with patch('app.music_training_sources.db.get_track', return_value=row):
+            with self.assertRaises(MusicLoraError) as stable:
+                source_path(selected, prefix='stable_lora')
+        self.assertEqual(stable.exception.code, 'stable_lora_track_license_restricted')
+
+    def test_non_ace_music_track_is_not_license_rejected(self) -> None:
+        selected = MusicLoraSource(track_id=8)
+        row = {'model': 'stable_audio3', 'audio_path': '/nonexistent/track.wav'}
+        with patch('app.music_training_sources.db.get_track', return_value=row):
+            with self.assertRaises(MusicLoraError) as invalid:
+                source_path(selected, prefix='music_training')
+        # Fails path validation, not the license guard.
+        self.assertEqual(invalid.exception.code, 'music_training_dataset_invalid')
+
     def test_dataset_source_uses_saved_revision_and_rejects_escapes_without_native_engine(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()

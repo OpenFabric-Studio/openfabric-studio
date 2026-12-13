@@ -122,6 +122,44 @@ export type AceLoraToggleRequest = {
   "use_lora": boolean
 }
 
+export type AceMusicEngineStatus = {
+  "id": "ace_music"
+  "supported": boolean
+  "installed": boolean
+  "weights_ready": boolean
+  "runtime": string
+  "detail": string
+  "busy"?: boolean
+  "terms_allowed"?: boolean
+}
+
+export type AceMusicJob = {
+  "id": string
+  "status": "queued" | "running" | "done" | "failed" | "cancelled" | "interrupted"
+  "created_at": string
+  "request": AceMusicRequest
+  "effective_seed": number
+  "stage": "queued" | "starting" | "generating" | "stopping" | "validating" | "publishing" | "finished"
+  "progress"?: (number | null)
+  "track"?: (SavedTrack | null)
+  "error_code"?: (string | null)
+  "actual_duration_seconds"?: (number | null)
+}
+
+export type AceMusicJobs = {
+  "jobs": Array<AceMusicJob>
+  "history_incomplete"?: boolean
+}
+
+export type AceMusicRequest = {
+  "engine": "ace_music"
+  "title"?: string
+  "prompt": string
+  "lyrics"?: string
+  "duration_seconds"?: (number | null)
+  "seed"?: (number | null)
+}
+
 export type Adjustment = {
   "release_id": string
   "amount": string
@@ -3047,14 +3085,14 @@ export type ModuleEvidence = {
 }
 
 export type ModuleInfo = {
-  "id": "ace_step" | "yue2" | "stable_audio3" | "speech" | "singing" | "separation" | "video" | "media" | "transcription" | "source_import" | "ebooks" | "kokoro" | "chatterbox" | "wan22" | "rvc" | "speaker_review" | "music_dsp" | "music_beats"
+  "id": "ace_step" | "yue2" | "stable_audio3" | "ace_music" | "speech" | "singing" | "separation" | "video" | "media" | "transcription" | "source_import" | "ebooks" | "kokoro" | "chatterbox" | "wan22" | "rvc" | "speaker_review" | "music_dsp" | "music_beats"
   "name": string
   "description": string
   "state": "unsupported" | "missing" | "partial" | "installed" | "ready"
   "supported": boolean
   "managed": boolean
   "automation": "automatic" | "manual" | "unsupported"
-  "dependencies": Array<"ace_step" | "yue2" | "stable_audio3" | "speech" | "singing" | "separation" | "video" | "media" | "transcription" | "source_import" | "ebooks" | "kokoro" | "chatterbox" | "wan22" | "rvc" | "speaker_review" | "music_dsp" | "music_beats">
+  "dependencies": Array<"ace_step" | "yue2" | "stable_audio3" | "ace_music" | "speech" | "singing" | "separation" | "video" | "media" | "transcription" | "source_import" | "ebooks" | "kokoro" | "chatterbox" | "wan22" | "rvc" | "speaker_review" | "music_dsp" | "music_beats">
   "capabilities": Array<string>
   "evidence": Array<ModuleEvidence>
   "actions": Array<ModuleAction>
@@ -3069,9 +3107,9 @@ export type ModuleInstallJob = {
   "state": "queued" | "running" | "completed" | "awaiting_manual" | "failed" | "cancelled" | "interrupted"
   "created_at": string
   "updated_at": string
-  "features": Array<"ace_step" | "yue2" | "stable_audio3" | "speech" | "singing" | "separation" | "video" | "media" | "transcription" | "source_import" | "ebooks" | "kokoro" | "chatterbox" | "wan22" | "rvc" | "speaker_review" | "music_dsp" | "music_beats">
+  "features": Array<"ace_step" | "yue2" | "stable_audio3" | "ace_music" | "speech" | "singing" | "separation" | "video" | "media" | "transcription" | "source_import" | "ebooks" | "kokoro" | "chatterbox" | "wan22" | "rvc" | "speaker_review" | "music_dsp" | "music_beats">
   "download_models": boolean
-  "reinstall"?: Array<"ace_step" | "yue2" | "stable_audio3" | "speech" | "singing" | "separation" | "video" | "media" | "transcription" | "source_import" | "ebooks" | "kokoro" | "chatterbox" | "wan22" | "rvc" | "speaker_review" | "music_dsp" | "music_beats">
+  "reinstall"?: Array<"ace_step" | "yue2" | "stable_audio3" | "ace_music" | "speech" | "singing" | "separation" | "video" | "media" | "transcription" | "source_import" | "ebooks" | "kokoro" | "chatterbox" | "wan22" | "rvc" | "speaker_review" | "music_dsp" | "music_beats">
   "stable_training_variant"?: ("small-music" | "medium" | null)
   "stable_generation_variant"?: ("small-music" | "medium" | null)
   "stable_conditioning_variant"?: ("small-music" | "medium" | null)
@@ -3084,9 +3122,9 @@ export type ModuleInstallJob = {
 }
 
 export type ModuleInstallRequest = {
-  "features": Array<"ace_step" | "yue2" | "stable_audio3" | "speech" | "singing" | "separation" | "video" | "media" | "transcription" | "source_import" | "ebooks" | "kokoro" | "chatterbox" | "wan22" | "rvc" | "speaker_review" | "music_dsp" | "music_beats">
+  "features": Array<"ace_step" | "yue2" | "stable_audio3" | "ace_music" | "speech" | "singing" | "separation" | "video" | "media" | "transcription" | "source_import" | "ebooks" | "kokoro" | "chatterbox" | "wan22" | "rvc" | "speaker_review" | "music_dsp" | "music_beats">
   "download_models"?: boolean
-  "reinstall"?: Array<"ace_step" | "yue2" | "stable_audio3" | "speech" | "singing" | "separation" | "video" | "media" | "transcription" | "source_import" | "ebooks" | "kokoro" | "chatterbox" | "wan22" | "rvc" | "speaker_review" | "music_dsp" | "music_beats">
+  "reinstall"?: Array<"ace_step" | "yue2" | "stable_audio3" | "ace_music" | "speech" | "singing" | "separation" | "video" | "media" | "transcription" | "source_import" | "ebooks" | "kokoro" | "chatterbox" | "wan22" | "rvc" | "speaker_review" | "music_dsp" | "music_beats">
   "stable_training_variant"?: ("small-music" | "medium" | null)
   "stable_generation_variant"?: ("small-music" | "medium" | null)
   "stable_conditioning_variant"?: ("small-music" | "medium" | null)
@@ -3103,11 +3141,11 @@ export type ModuleInventory = {
   "free_bytes"?: (number | null)
   "checked_at": string
   "modules": Array<ModuleInfo>
-  "recommended_features"?: Array<"ace_step" | "yue2" | "stable_audio3" | "speech" | "singing" | "separation" | "video" | "media" | "transcription" | "source_import" | "ebooks" | "kokoro" | "chatterbox" | "wan22" | "rvc" | "speaker_review" | "music_dsp" | "music_beats">
+  "recommended_features"?: Array<"ace_step" | "yue2" | "stable_audio3" | "ace_music" | "speech" | "singing" | "separation" | "video" | "media" | "transcription" | "source_import" | "ebooks" | "kokoro" | "chatterbox" | "wan22" | "rvc" | "speaker_review" | "music_dsp" | "music_beats">
 }
 
 export type ModuleJobStep = {
-  "module_id": "ace_step" | "yue2" | "stable_audio3" | "speech" | "singing" | "separation" | "video" | "media" | "transcription" | "source_import" | "ebooks" | "kokoro" | "chatterbox" | "wan22" | "rvc" | "speaker_review" | "music_dsp" | "music_beats"
+  "module_id": "ace_step" | "yue2" | "stable_audio3" | "ace_music" | "speech" | "singing" | "separation" | "video" | "media" | "transcription" | "source_import" | "ebooks" | "kokoro" | "chatterbox" | "wan22" | "rvc" | "speaker_review" | "music_dsp" | "music_beats"
   "name": string
   "state": "queued" | "running" | "verified" | "manual" | "skipped" | "failed"
   "detail": string
@@ -3148,9 +3186,9 @@ export type ModuleLicenseEvidence = {
 }
 
 export type ModulePlan = {
-  "features": Array<"ace_step" | "yue2" | "stable_audio3" | "speech" | "singing" | "separation" | "video" | "media" | "transcription" | "source_import" | "ebooks" | "kokoro" | "chatterbox" | "wan22" | "rvc" | "speaker_review" | "music_dsp" | "music_beats">
+  "features": Array<"ace_step" | "yue2" | "stable_audio3" | "ace_music" | "speech" | "singing" | "separation" | "video" | "media" | "transcription" | "source_import" | "ebooks" | "kokoro" | "chatterbox" | "wan22" | "rvc" | "speaker_review" | "music_dsp" | "music_beats">
   "download_models": boolean
-  "reinstall"?: Array<"ace_step" | "yue2" | "stable_audio3" | "speech" | "singing" | "separation" | "video" | "media" | "transcription" | "source_import" | "ebooks" | "kokoro" | "chatterbox" | "wan22" | "rvc" | "speaker_review" | "music_dsp" | "music_beats">
+  "reinstall"?: Array<"ace_step" | "yue2" | "stable_audio3" | "ace_music" | "speech" | "singing" | "separation" | "video" | "media" | "transcription" | "source_import" | "ebooks" | "kokoro" | "chatterbox" | "wan22" | "rvc" | "speaker_review" | "music_dsp" | "music_beats">
   "stable_training_variant"?: ("small-music" | "medium" | null)
   "stable_generation_variant"?: ("small-music" | "medium" | null)
   "stable_conditioning_variant"?: ("small-music" | "medium" | null)
@@ -3167,9 +3205,9 @@ export type ModulePlan = {
 }
 
 export type ModulePlanRequest = {
-  "features": Array<"ace_step" | "yue2" | "stable_audio3" | "speech" | "singing" | "separation" | "video" | "media" | "transcription" | "source_import" | "ebooks" | "kokoro" | "chatterbox" | "wan22" | "rvc" | "speaker_review" | "music_dsp" | "music_beats">
+  "features": Array<"ace_step" | "yue2" | "stable_audio3" | "ace_music" | "speech" | "singing" | "separation" | "video" | "media" | "transcription" | "source_import" | "ebooks" | "kokoro" | "chatterbox" | "wan22" | "rvc" | "speaker_review" | "music_dsp" | "music_beats">
   "download_models"?: boolean
-  "reinstall"?: Array<"ace_step" | "yue2" | "stable_audio3" | "speech" | "singing" | "separation" | "video" | "media" | "transcription" | "source_import" | "ebooks" | "kokoro" | "chatterbox" | "wan22" | "rvc" | "speaker_review" | "music_dsp" | "music_beats">
+  "reinstall"?: Array<"ace_step" | "yue2" | "stable_audio3" | "ace_music" | "speech" | "singing" | "separation" | "video" | "media" | "transcription" | "source_import" | "ebooks" | "kokoro" | "chatterbox" | "wan22" | "rvc" | "speaker_review" | "music_dsp" | "music_beats">
   "stable_training_variant"?: ("small-music" | "medium" | null)
   "stable_generation_variant"?: ("small-music" | "medium" | null)
   "stable_conditioning_variant"?: ("small-music" | "medium" | null)
@@ -3178,7 +3216,7 @@ export type ModulePlanRequest = {
 }
 
 export type ModulePlanStep = {
-  "module_id": "ace_step" | "yue2" | "stable_audio3" | "speech" | "singing" | "separation" | "video" | "media" | "transcription" | "source_import" | "ebooks" | "kokoro" | "chatterbox" | "wan22" | "rvc" | "speaker_review" | "music_dsp" | "music_beats"
+  "module_id": "ace_step" | "yue2" | "stable_audio3" | "ace_music" | "speech" | "singing" | "separation" | "video" | "media" | "transcription" | "source_import" | "ebooks" | "kokoro" | "chatterbox" | "wan22" | "rvc" | "speaker_review" | "music_dsp" | "music_beats"
   "name": string
   "operation": "install" | "verify" | "reuse" | "manual" | "unsupported"
   "estimated_download_bytes"?: (number | null)
@@ -3590,6 +3628,11 @@ export type MusicProjectSource = {
   "sha256": string
 }
 
+export type MusicQueueAceMusicRequest = {
+  "engine": "ace_music"
+  "request": AceMusicRequest
+}
+
 export type MusicQueueAceRequest = {
   "engine": "ace_step"
   "request": AceGenerationSettings
@@ -3640,7 +3683,7 @@ export type MusicQueueControlRequest = {
 }
 
 export type MusicQueueEngineSelection = {
-  "engine": "ace_step" | "yue2" | "stable_audio3"
+  "engine": "ace_step" | "yue2" | "stable_audio3" | "ace_music"
   "variations"?: number
   "variant"?: "small-music" | "medium"
   "precision"?: "q8_0" | "q4_0"
@@ -3663,9 +3706,9 @@ export type MusicQueueErrorResponse = {
 }
 
 export type MusicQueueItem = {
-  "engine": "ace_step" | "yue2" | "stable_audio3"
+  "engine": "ace_step" | "yue2" | "stable_audio3" | "ace_music"
   "variation_index": number
-  "payload": ((MusicQueueAceRequest | MusicQueueYueRequest | MusicQueueStableRequest) & { "engine": "ace_step" | "stable_audio3" | "yue2" })
+  "payload": ((MusicQueueAceRequest | MusicQueueYueRequest | MusicQueueStableRequest | MusicQueueAceMusicRequest) & { "engine": "ace_music" | "ace_step" | "stable_audio3" | "yue2" })
   "adapters"?: Array<MusicAdapter>
   "id": string
   "batch_id": string
@@ -3693,9 +3736,9 @@ export type MusicQueueModelPlan = {
 }
 
 export type MusicQueueNormalizedItem = {
-  "engine": "ace_step" | "yue2" | "stable_audio3"
+  "engine": "ace_step" | "yue2" | "stable_audio3" | "ace_music"
   "variation_index": number
-  "payload": ((MusicQueueAceRequest | MusicQueueYueRequest | MusicQueueStableRequest) & { "engine": "ace_step" | "stable_audio3" | "yue2" })
+  "payload": ((MusicQueueAceRequest | MusicQueueYueRequest | MusicQueueStableRequest | MusicQueueAceMusicRequest) & { "engine": "ace_music" | "ace_step" | "stable_audio3" | "yue2" })
   "adapters"?: Array<MusicAdapter>
 }
 
@@ -3715,7 +3758,7 @@ export type MusicQueuePreviewRequest = {
 }
 
 export type MusicQueueReadiness = {
-  "engine": "ace_step" | "yue2" | "stable_audio3"
+  "engine": "ace_step" | "yue2" | "stable_audio3" | "ace_music"
   "supported": boolean
   "installed": boolean
   "weights_ready": boolean
@@ -3757,7 +3800,7 @@ export type MusicQueueYueRequest = {
 }
 
 export type MusicTermsAcceptRequest = {
-  "engine": "ace_step" | "yue2" | "stable_audio3"
+  "engine": "ace_step" | "yue2" | "stable_audio3" | "ace_music"
   "operation": "setup" | "generation" | "training" | "transcription"
   "expected_revision": number
   "terms_digests": Array<string>
@@ -3785,7 +3828,7 @@ export type MusicTermsSettingsResponse = {
 }
 
 export type MusicTermsSnapshot = {
-  "engine": "ace_step" | "yue2" | "stable_audio3"
+  "engine": "ace_step" | "yue2" | "stable_audio3" | "ace_music"
   "operation": "setup" | "generation" | "training" | "transcription"
   "revision": number
   "noncommercial_enabled": boolean
@@ -5463,7 +5506,7 @@ export type SavedTrack = {
   "id": number
   "short_id": (number | null)
   "is_favorite"?: boolean
-  "model": "ace_step" | "yue2" | "editor" | "upload" | "openrouter" | "heartmula" | "stable_audio3" | "beat" | "mashup" | "beat_song"
+  "model": "ace_step" | "yue2" | "editor" | "upload" | "openrouter" | "heartmula" | "stable_audio3" | "ace_music" | "beat" | "mashup" | "beat_song"
   "created_at": string
   "title": string
   "lyrics": string
@@ -6007,7 +6050,7 @@ export type SupportEngineState = {
 }
 
 export type SupportModuleState = {
-  "id": "ace_step" | "yue2" | "stable_audio3" | "speech" | "singing" | "separation" | "video" | "media" | "transcription" | "source_import" | "ebooks" | "kokoro" | "chatterbox" | "wan22" | "rvc" | "speaker_review" | "music_dsp" | "music_beats"
+  "id": "ace_step" | "yue2" | "stable_audio3" | "ace_music" | "speech" | "singing" | "separation" | "video" | "media" | "transcription" | "source_import" | "ebooks" | "kokoro" | "chatterbox" | "wan22" | "rvc" | "speaker_review" | "music_dsp" | "music_beats"
   "state": "unsupported" | "missing" | "partial" | "installed" | "ready"
   "supported": boolean
   "managed": boolean
@@ -7231,6 +7274,7 @@ const schemas = {
           "openrouter",
           "heartmula",
           "stable_audio3",
+          "ace_music",
           "beat",
           "mashup",
           "beat_song"
@@ -21870,6 +21914,7 @@ const schemas = {
           "ace_step",
           "yue2",
           "stable_audio3",
+          "ace_music",
           "speech",
           "singing",
           "separation",
@@ -21926,6 +21971,7 @@ const schemas = {
             "ace_step",
             "yue2",
             "stable_audio3",
+            "ace_music",
             "speech",
             "singing",
             "separation",
@@ -22050,6 +22096,7 @@ const schemas = {
             "ace_step",
             "yue2",
             "stable_audio3",
+            "ace_music",
             "speech",
             "singing",
             "separation",
@@ -22068,7 +22115,7 @@ const schemas = {
           ],
           "type": "string"
         },
-        "maxItems": 18,
+        "maxItems": 19,
         "type": "array"
       }
     },
@@ -22091,6 +22138,7 @@ const schemas = {
             "ace_step",
             "yue2",
             "stable_audio3",
+            "ace_music",
             "speech",
             "singing",
             "separation",
@@ -22109,7 +22157,7 @@ const schemas = {
           ],
           "type": "string"
         },
-        "maxItems": 18,
+        "maxItems": 19,
         "minItems": 1,
         "type": "array"
       },
@@ -22122,6 +22170,7 @@ const schemas = {
             "ace_step",
             "yue2",
             "stable_audio3",
+            "ace_music",
             "speech",
             "singing",
             "separation",
@@ -22140,7 +22189,7 @@ const schemas = {
           ],
           "type": "string"
         },
-        "maxItems": 18,
+        "maxItems": 19,
         "type": "array"
       },
       "stable_training_variant": {
@@ -22220,6 +22269,7 @@ const schemas = {
           "ace_step",
           "yue2",
           "stable_audio3",
+          "ace_music",
           "speech",
           "singing",
           "separation",
@@ -22296,6 +22346,7 @@ const schemas = {
             "ace_step",
             "yue2",
             "stable_audio3",
+            "ace_music",
             "speech",
             "singing",
             "separation",
@@ -22325,6 +22376,7 @@ const schemas = {
             "ace_step",
             "yue2",
             "stable_audio3",
+            "ace_music",
             "speech",
             "singing",
             "separation",
@@ -22343,7 +22395,7 @@ const schemas = {
           ],
           "type": "string"
         },
-        "maxItems": 18,
+        "maxItems": 19,
         "type": "array"
       },
       "stable_training_variant": {
@@ -22473,6 +22525,7 @@ const schemas = {
             "ace_step",
             "yue2",
             "stable_audio3",
+            "ace_music",
             "speech",
             "singing",
             "separation",
@@ -22491,7 +22544,7 @@ const schemas = {
           ],
           "type": "string"
         },
-        "maxItems": 18,
+        "maxItems": 19,
         "minItems": 1,
         "type": "array"
       },
@@ -22504,6 +22557,7 @@ const schemas = {
             "ace_step",
             "yue2",
             "stable_audio3",
+            "ace_music",
             "speech",
             "singing",
             "separation",
@@ -22522,7 +22576,7 @@ const schemas = {
           ],
           "type": "string"
         },
-        "maxItems": 18,
+        "maxItems": 19,
         "type": "array"
       },
       "stable_training_variant": {
@@ -22754,6 +22808,7 @@ const schemas = {
           "ace_step",
           "yue2",
           "stable_audio3",
+          "ace_music",
           "speech",
           "singing",
           "separation",
@@ -22876,6 +22931,7 @@ const schemas = {
             "ace_step",
             "yue2",
             "stable_audio3",
+            "ace_music",
             "speech",
             "singing",
             "separation",
@@ -22905,6 +22961,7 @@ const schemas = {
             "ace_step",
             "yue2",
             "stable_audio3",
+            "ace_music",
             "speech",
             "singing",
             "separation",
@@ -22923,7 +22980,7 @@ const schemas = {
           ],
           "type": "string"
         },
-        "maxItems": 18,
+        "maxItems": 19,
         "type": "array"
       },
       "stable_training_variant": {
@@ -40615,6 +40672,205 @@ const schemas = {
     ],
     "type": "object"
   },
+  "AceMusicRequest": {
+    "additionalProperties": false,
+    "properties": {
+      "engine": {
+        "const": "ace_music",
+        "type": "string"
+      },
+      "title": {
+        "maxLength": 500,
+        "type": "string"
+      },
+      "prompt": {
+        "maxLength": 4000,
+        "minLength": 1,
+        "type": "string"
+      },
+      "lyrics": {
+        "maxLength": 20000,
+        "type": "string"
+      },
+      "duration_seconds": {
+        "anyOf": [
+          {
+            "maximum": 600,
+            "minimum": 10,
+            "type": "integer"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "seed": {
+        "anyOf": [
+          {
+            "maximum": 2147483647,
+            "minimum": 0,
+            "type": "integer"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      }
+    },
+    "required": [
+      "engine",
+      "prompt"
+    ],
+    "type": "object"
+  },
+  "AceMusicEngineStatus": {
+    "properties": {
+      "id": {
+        "const": "ace_music",
+        "type": "string"
+      },
+      "supported": {
+        "type": "boolean"
+      },
+      "installed": {
+        "type": "boolean"
+      },
+      "weights_ready": {
+        "type": "boolean"
+      },
+      "runtime": {
+        "type": "string"
+      },
+      "detail": {
+        "type": "string"
+      },
+      "busy": {
+        "type": "boolean"
+      },
+      "terms_allowed": {
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "id",
+      "supported",
+      "installed",
+      "weights_ready",
+      "runtime",
+      "detail"
+    ],
+    "type": "object"
+  },
+  "AceMusicJob": {
+    "properties": {
+      "id": {
+        "pattern": "^[0-9a-f]{32}$",
+        "type": "string"
+      },
+      "status": {
+        "enum": [
+          "queued",
+          "running",
+          "done",
+          "failed",
+          "cancelled",
+          "interrupted"
+        ],
+        "type": "string"
+      },
+      "created_at": {
+        "type": "string"
+      },
+      "request": {
+        "$ref": "#/$defs/AceMusicRequest"
+      },
+      "effective_seed": {
+        "type": "integer"
+      },
+      "stage": {
+        "enum": [
+          "queued",
+          "starting",
+          "generating",
+          "stopping",
+          "validating",
+          "publishing",
+          "finished"
+        ],
+        "type": "string"
+      },
+      "progress": {
+        "anyOf": [
+          {
+            "maximum": 100,
+            "minimum": 0,
+            "type": "integer"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "track": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/SavedTrack"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "error_code": {
+        "anyOf": [
+          {
+            "maxLength": 80,
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "actual_duration_seconds": {
+        "anyOf": [
+          {
+            "type": "number"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      }
+    },
+    "required": [
+      "id",
+      "status",
+      "created_at",
+      "request",
+      "effective_seed",
+      "stage"
+    ],
+    "type": "object"
+  },
+  "AceMusicJobs": {
+    "properties": {
+      "jobs": {
+        "items": {
+          "$ref": "#/$defs/AceMusicJob"
+        },
+        "maxItems": 1000,
+        "type": "array"
+      },
+      "history_incomplete": {
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "jobs"
+    ],
+    "type": "object"
+  },
   "MusicAdapters": {
     "properties": {
       "adapters": {
@@ -41579,7 +41835,8 @@ const schemas = {
         "enum": [
           "ace_step",
           "yue2",
-          "stable_audio3"
+          "stable_audio3",
+          "ace_music"
         ],
         "type": "string"
       },
@@ -41689,7 +41946,7 @@ const schemas = {
         "items": {
           "$ref": "#/$defs/MusicQueueEngineSelection"
         },
-        "maxItems": 3,
+        "maxItems": 4,
         "minItems": 1,
         "type": "array"
       }
@@ -41707,7 +41964,8 @@ const schemas = {
         "enum": [
           "ace_step",
           "yue2",
-          "stable_audio3"
+          "stable_audio3",
+          "ace_music"
         ],
         "type": "string"
       },
@@ -41771,7 +42029,7 @@ const schemas = {
         "items": {
           "$ref": "#/$defs/MusicQueueReadiness"
         },
-        "maxItems": 3,
+        "maxItems": 4,
         "type": "array"
       },
       "adapters": {
@@ -41968,6 +42226,23 @@ const schemas = {
     ],
     "type": "object"
   },
+  "MusicQueueAceMusicRequest": {
+    "additionalProperties": false,
+    "properties": {
+      "engine": {
+        "const": "ace_music",
+        "type": "string"
+      },
+      "request": {
+        "$ref": "#/$defs/AceMusicRequest"
+      }
+    },
+    "required": [
+      "engine",
+      "request"
+    ],
+    "type": "object"
+  },
   "MusicQueueNormalizedItem": {
     "additionalProperties": false,
     "properties": {
@@ -41975,7 +42250,8 @@ const schemas = {
         "enum": [
           "ace_step",
           "yue2",
-          "stable_audio3"
+          "stable_audio3",
+          "ace_music"
         ],
         "type": "string"
       },
@@ -41987,6 +42263,7 @@ const schemas = {
       "payload": {
         "discriminator": {
           "mapping": {
+            "ace_music": "#/$defs/MusicQueueAceMusicRequest",
             "ace_step": "#/$defs/MusicQueueAceRequest",
             "stable_audio3": "#/$defs/MusicQueueStableRequest",
             "yue2": "#/$defs/MusicQueueYueRequest"
@@ -42002,6 +42279,9 @@ const schemas = {
           },
           {
             "$ref": "#/$defs/MusicQueueStableRequest"
+          },
+          {
+            "$ref": "#/$defs/MusicQueueAceMusicRequest"
           }
         ]
       },
@@ -42030,7 +42310,7 @@ const schemas = {
         "items": {
           "$ref": "#/$defs/MusicQueueEngineSelection"
         },
-        "maxItems": 3,
+        "maxItems": 4,
         "minItems": 1,
         "type": "array"
       },
@@ -42038,7 +42318,7 @@ const schemas = {
         "items": {
           "$ref": "#/$defs/MusicQueueModelPlan"
         },
-        "maxItems": 3,
+        "maxItems": 4,
         "minItems": 1,
         "type": "array"
       },
@@ -42099,7 +42379,8 @@ const schemas = {
         "enum": [
           "ace_step",
           "yue2",
-          "stable_audio3"
+          "stable_audio3",
+          "ace_music"
         ],
         "type": "string"
       },
@@ -42111,6 +42392,7 @@ const schemas = {
       "payload": {
         "discriminator": {
           "mapping": {
+            "ace_music": "#/$defs/MusicQueueAceMusicRequest",
             "ace_step": "#/$defs/MusicQueueAceRequest",
             "stable_audio3": "#/$defs/MusicQueueStableRequest",
             "yue2": "#/$defs/MusicQueueYueRequest"
@@ -42126,6 +42408,9 @@ const schemas = {
           },
           {
             "$ref": "#/$defs/MusicQueueStableRequest"
+          },
+          {
+            "$ref": "#/$defs/MusicQueueAceMusicRequest"
           }
         ]
       },
@@ -42244,7 +42529,7 @@ const schemas = {
         "items": {
           "$ref": "#/$defs/MusicQueueEngineSelection"
         },
-        "maxItems": 3,
+        "maxItems": 4,
         "minItems": 1,
         "type": "array"
       },
@@ -42252,7 +42537,7 @@ const schemas = {
         "items": {
           "$ref": "#/$defs/MusicQueueModelPlan"
         },
-        "maxItems": 3,
+        "maxItems": 4,
         "minItems": 1,
         "type": "array"
       },
@@ -42339,7 +42624,7 @@ const schemas = {
         "items": {
           "$ref": "#/$defs/MusicQueueEngineSelection"
         },
-        "maxItems": 3,
+        "maxItems": 4,
         "minItems": 1,
         "type": "array"
       },
@@ -42525,7 +42810,8 @@ const schemas = {
         "enum": [
           "ace_step",
           "yue2",
-          "stable_audio3"
+          "stable_audio3",
+          "ace_music"
         ],
         "type": "string"
       },
@@ -42574,7 +42860,8 @@ const schemas = {
         "enum": [
           "ace_step",
           "yue2",
-          "stable_audio3"
+          "stable_audio3",
+          "ace_music"
         ],
         "type": "string"
       },
@@ -43771,6 +44058,7 @@ const schemas = {
           "ace_step",
           "yue2",
           "stable_audio3",
+          "ace_music",
           "speech",
           "singing",
           "separation",
@@ -43947,7 +44235,7 @@ const schemas = {
         "items": {
           "$ref": "#/$defs/SupportModuleState"
         },
-        "maxItems": 18,
+        "maxItems": 19,
         "type": "array"
       },
       "engines": {
@@ -51354,6 +51642,38 @@ function isLocalMusicJobs(value: unknown): value is LocalMusicJobs {
 }
 export function parseLocalMusicJobs(value: unknown): LocalMusicJobs {
   if (!isLocalMusicJobs(value)) throw new TypeError("Invalid LocalMusicJobs response")
+  return value
+}
+
+function isAceMusicRequest(value: unknown): value is AceMusicRequest {
+  return decodeSchema(schemas.AceMusicRequest, value, schemas)
+}
+export function parseAceMusicRequest(value: unknown): AceMusicRequest {
+  if (!isAceMusicRequest(value)) throw new TypeError("Invalid AceMusicRequest response")
+  return value
+}
+
+function isAceMusicEngineStatus(value: unknown): value is AceMusicEngineStatus {
+  return decodeSchema(schemas.AceMusicEngineStatus, value, schemas)
+}
+export function parseAceMusicEngineStatus(value: unknown): AceMusicEngineStatus {
+  if (!isAceMusicEngineStatus(value)) throw new TypeError("Invalid AceMusicEngineStatus response")
+  return value
+}
+
+function isAceMusicJob(value: unknown): value is AceMusicJob {
+  return decodeSchema(schemas.AceMusicJob, value, schemas)
+}
+export function parseAceMusicJob(value: unknown): AceMusicJob {
+  if (!isAceMusicJob(value)) throw new TypeError("Invalid AceMusicJob response")
+  return value
+}
+
+function isAceMusicJobs(value: unknown): value is AceMusicJobs {
+  return decodeSchema(schemas.AceMusicJobs, value, schemas)
+}
+export function parseAceMusicJobs(value: unknown): AceMusicJobs {
+  if (!isAceMusicJobs(value)) throw new TypeError("Invalid AceMusicJobs response")
   return value
 }
 

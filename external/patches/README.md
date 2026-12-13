@@ -1,6 +1,6 @@
-# Patches for ACE-Step-1.5 and audio.cpp (YuE2)
+# Patches for ACE-Step-1.5, audio.cpp (YuE2) and ACE-Music-V1-Flash
 
-Remiqora orchestrates two external inference engines that are **not**
+Remiqora orchestrates several external inference engines that are **not**
 vendored into this repository. `setup_models.ps1` clones the original
 upstream projects and, for ACE-Step, applies the small patch in this folder
 on top, so the engine exposes the extra bits Remiqora's backend actually
@@ -22,6 +22,25 @@ replaces them entirely.
   it, small LoRA/LoKr training-route additions, and a launch-script fix
   (`PYTHONUTF8=1` in `start_api_server.bat`, so nano-vllm's logging doesn't
   crash on non-English Windows locales).
+
+## ace-music-no-autostart.patch
+
+- Upstream: https://github.com/ACE-Music/ACE-Music-V1-Flash
+- Base commit: `bcd16f844619e1e64dbceabc0e8018a17cb61d8d` (release tag v0.1.1)
+- License: Apache-2.0 (source)
+- Patch SHA-256: `07fa3c240b1ad2b87f0c7c3296e55d7e595f9a98bccd8e679dd3a0ab633a1ace`
+- Target: `src/crates/acemusic/src/service.rs`, `Service::wait_for_service`.
+- Adds: an OpenFabric guard that refuses the background-service autostart path
+  when `OPENFABRIC_ACEMUSIC_NO_AUTOSTART=1`. OpenFabric's job runner owns the
+  native service lifecycle — it spawns a private `acemusic serve`, waits on the
+  private port, and stops/verifies it after every job — so the upstream client
+  fallback that would spawn an unmanaged `acemusic serve` daemon must not run.
+  With the guard set, a client against a dead port fails fast instead of
+  starting a daemon OpenFabric is not supervising. The runtime
+  (`backend/app/ace_music_runtime.py`) always sets the variable for its
+  isolated environment; apply this patch when cloning the pinned source so the
+  variable is honoured. Without it, a live `acemusic run` against a dead port
+  could autostart an unmanaged daemon.
 
 ## audio.cpp (YuE2)
 

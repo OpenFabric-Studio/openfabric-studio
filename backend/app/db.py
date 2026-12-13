@@ -214,6 +214,8 @@ def _open_db() -> sqlite3.Connection:
             migrate_cloud_music(_db)
             from .local_music import migrate as migrate_local_music
             migrate_local_music(_db)
+            from .ace_music_jobs import migrate as migrate_ace_music
+            migrate_ace_music(_db)
             from .stable_lora import migrate as migrate_stable_lora
             migrate_stable_lora(_db)
             from .music_training import migrate as migrate_music_training
@@ -278,6 +280,7 @@ def insert_track(
     yue_job_id: str | None = None,
     cloud_music_job_id: str | None = None,
     local_music_job_id: str | None = None,
+    ace_music_job_id: str | None = None,
     beat_job_id: str | None = None,
     replacement_render_id: str | None = None,
     mashup_job_id: str | None = None,
@@ -324,6 +327,10 @@ def insert_track(
             attached_local = db.execute('UPDATE local_music_jobs SET track_id=? WHERE id=? AND track_id IS NULL', (cur.lastrowid, local_music_job_id))
             if attached_local.rowcount != 1:
                 raise ValueError('invalid_local_music_attachment')
+        if ace_music_job_id is not None:
+            attached_ace_music = db.execute('UPDATE ace_music_jobs SET track_id=? WHERE id=? AND track_id IS NULL', (cur.lastrowid, ace_music_job_id))
+            if attached_ace_music.rowcount != 1:
+                raise ValueError('invalid_ace_music_attachment')
         if beat_job_id is not None:
             attached_beat = db.execute('UPDATE beat_render_jobs SET track_id=? WHERE id=? AND track_id IS NULL', (cur.lastrowid, beat_job_id))
             if attached_beat.rowcount != 1:

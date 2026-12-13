@@ -16,6 +16,7 @@ export const appRoutes: RouteRecordRaw[] = [
         { path: 'openrouter', name: 'openrouter-music', component: () => import('./views/music/CloudMusicPanel.vue') },
         { path: 'yue2', name: 'yue2', component: () => import('./views/yue2/Yue2Page.vue') },
         { path: 'stable-audio3', name: 'stable_audio3', component: () => import('./views/music/LocalMusicPanel.vue'), props: { engine: 'stable_audio3' } },
+        { path: 'ace-music', name: 'ace-music', component: () => import('./views/music/AceMusicPanel.vue') },
         {
           path: 'lora', component: () => import('./views/music/LoraWorkspacePage.vue'),
           children: [

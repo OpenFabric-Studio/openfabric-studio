@@ -42,37 +42,60 @@ def _connection() -> Iterator[sqlite3.Connection]:
         connection.close()
 
 
+_SCHEMA_VERSION = 2
+_ENGINE_VALUES = "'ace_step','yue2','stable_audio3','ace_music'"
+
+
 def _schema_version(connection: sqlite3.Connection) -> int | None:
     exists = connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='music_terms_schema'").fetchone()
     if exists is None:
         return None
     row = connection.execute('SELECT version FROM music_terms_schema WHERE id=1').fetchone()
-    if row is None or row['version'] != 1:
+    if row is None or row['version'] not in (1, _SCHEMA_VERSION):
         raise MusicTermsError('music_terms_unavailable', 503)
-    return 1
+    return int(row['version'])
+
+
+def _migrate_v1_to_v2(connection: sqlite3.Connection) -> None:
+    """Rebuild acknowledgements with the extended engine CHECK (v2 adds ace_music)."""
+    connection.execute(f'''CREATE TABLE music_terms_acknowledgements_v2 (
+        engine TEXT NOT NULL CHECK(engine IN ({_ENGINE_VALUES})),
+        operation TEXT NOT NULL CHECK(operation IN ('setup','generation','training','transcription')),
+        component_id TEXT NOT NULL CHECK(length(component_id) BETWEEN 1 AND 120),
+        terms_digest TEXT NOT NULL CHECK(length(terms_digest)=64 AND terms_digest NOT GLOB '*[^0-9a-f]*'),
+        accepted_at TEXT NOT NULL, PRIMARY KEY(engine,operation,component_id,terms_digest))''')
+    connection.execute('''INSERT OR IGNORE INTO music_terms_acknowledgements_v2
+        SELECT engine,operation,component_id,terms_digest,accepted_at FROM music_terms_acknowledgements''')
+    connection.execute('DROP TABLE music_terms_acknowledgements')
+    connection.execute('ALTER TABLE music_terms_acknowledgements_v2 RENAME TO music_terms_acknowledgements')
+    connection.execute('UPDATE music_terms_schema SET version=2 WHERE id=1')
 
 
 def _ensure_schema() -> None:
     with _connection() as connection:
-        if _schema_version(connection) is not None:
+        version = _schema_version(connection)
+        if version == _SCHEMA_VERSION:
             return
         try:
             connection.execute('BEGIN IMMEDIATE')
-            if _schema_version(connection) is None:
-                connection.execute('''CREATE TABLE music_terms_schema (
-                    id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL CHECK(version=1))''')
+            version = _schema_version(connection)
+            if version is None:
+                connection.execute(f'''CREATE TABLE music_terms_schema (
+                    id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL CHECK(version<=2))''')
                 connection.execute('''CREATE TABLE music_terms_policy (
                     id INTEGER PRIMARY KEY CHECK(id=1),
                     revision INTEGER NOT NULL CHECK(revision BETWEEN 0 AND 9007199254740991),
                     noncommercial_enabled INTEGER NOT NULL CHECK(noncommercial_enabled IN (0,1)))''')
-                connection.execute('''CREATE TABLE music_terms_acknowledgements (
-                    engine TEXT NOT NULL CHECK(engine IN ('ace_step','yue2','stable_audio3')),
+                connection.execute(f'''CREATE TABLE music_terms_acknowledgements (
+                    engine TEXT NOT NULL CHECK(engine IN ({_ENGINE_VALUES})),
                     operation TEXT NOT NULL CHECK(operation IN ('setup','generation','training','transcription')),
                     component_id TEXT NOT NULL CHECK(length(component_id) BETWEEN 1 AND 120),
                     terms_digest TEXT NOT NULL CHECK(length(terms_digest)=64 AND terms_digest NOT GLOB '*[^0-9a-f]*'),
                     accepted_at TEXT NOT NULL, PRIMARY KEY(engine,operation,component_id,terms_digest))''')
                 connection.execute('INSERT INTO music_terms_policy VALUES(1,0,0)')
-                connection.execute('INSERT INTO music_terms_schema VALUES(1,1)')
+                connection.execute(f'INSERT INTO music_terms_schema VALUES(1,{_SCHEMA_VERSION})')
+            elif version == 1:
+                _migrate_v1_to_v2(connection)
             connection.commit()
         except BaseException:
             connection.rollback()

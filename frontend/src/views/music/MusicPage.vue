@@ -64,6 +64,7 @@ async function select(id: ModelId) {
             <AppIcon :name="id" /><span class="menu-copy"><span class="menu-title">{{ MODEL_LABELS[id] }}</span><span class="menu-detail"><span class="status-dot" :class="ENGINE_STATUS_CLASSES[statusOf(id)]" aria-hidden="true" />{{ t(ENGINE_STATUS_KEYS[statusOf(id)]) }}</span></span><span class="chevron" aria-hidden="true" />
           </button>
           <RouterLink to="/music/stable-audio3" data-model="stable_audio3" class="menu-row" :aria-current="route.name === 'stable_audio3' ? 'page' : undefined"><AppIcon name="yue2" /><span class="menu-copy"><span class="menu-title">{{ t('localMusic.engines.stable_audio3') }}</span><span class="menu-detail">{{ t('localMusic.experimental') }}</span></span><span class="chevron" aria-hidden="true" /></RouterLink>
+          <RouterLink to="/music/ace-music" data-model="ace_music" class="menu-row" :aria-current="route.name === 'ace-music' ? 'page' : undefined"><AppIcon name="yue2" /><span class="menu-copy"><span class="menu-title">{{ t('aceMusic.title') }}</span><span class="menu-detail">{{ t('localMusic.experimental') }}</span></span><span class="chevron" aria-hidden="true" /></RouterLink>
           <RouterLink to="/music/openrouter" data-model="openrouter" class="menu-row" :aria-current="route.name === 'openrouter-music' ? 'page' : undefined"><AppIcon name="yue2" /><span class="menu-copy"><span class="menu-title">{{ t('cloudMusic.title') }}</span><span class="menu-detail">OpenRouter</span></span><span class="chevron" aria-hidden="true" /></RouterLink>
         </div>
       </section>
@@ -89,6 +90,7 @@ async function select(id: ModelId) {
         <div class="model-list">
           <button v-for="id in models" :key="id" type="button" class="model-card" :disabled="busy" @click="select(id)"><AppIcon :name="id" /><span><strong>{{ MODEL_LABELS[id] }}</strong><small>{{ t(ENGINE_STATUS_KEYS[statusOf(id)]) }}</small></span></button>
           <RouterLink to="/music/stable-audio3" class="model-card"><AppIcon name="yue2" /><span><strong>{{ t('localMusic.engines.stable_audio3') }}</strong><small>{{ t('localMusic.experimental') }}</small></span></RouterLink>
+          <RouterLink to="/music/ace-music" class="model-card"><AppIcon name="yue2" /><span><strong>{{ t('aceMusic.title') }}</strong><small>{{ t('localMusic.experimental') }}</small></span></RouterLink>
           <RouterLink to="/music/openrouter" class="model-card"><AppIcon name="yue2" /><span><strong>{{ t('cloudMusic.title') }}</strong><small>OpenRouter</small></span></RouterLink>
         </div>
       </section>

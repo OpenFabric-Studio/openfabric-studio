@@ -170,7 +170,7 @@ def track_component(track_id: int,version_id: str,source_sha256: str,*,is_voice:
         if isinstance(raw_params,str):
             try:params=TypeAdapter(JsonObject).validate_json(raw_params)
             except ValidationError:pass
-    content: ContentOrigin='generated' if model in {'ace_step','yue2','stable_audio3','openrouter'} else 'unknown'
+    content: ContentOrigin='generated' if model in {'ace_step','yue2','stable_audio3','ace_music','openrouter'} else 'unknown'
     if row is not None and model=='editor':
         ancestors=params.get('source_track_ids')
         if isinstance(ancestors,list) and 0<len(ancestors)<=100:
@@ -181,7 +181,7 @@ def track_component(track_id: int,version_id: str,source_sha256: str,*,is_voice:
                 parent=db.get_track(identifier)
                 raw_parent: object=parent['model'] if parent is not None and 'model' in parent.keys() else None
                 parent_model=raw_parent if isinstance(raw_parent,str) else ''
-                kinds.add('generated' if parent_model in {'ace_step','yue2','stable_audio3','openrouter'} else 'unknown')
+                kinds.add('generated' if parent_model in {'ace_step','yue2','stable_audio3','ace_music','openrouter'} else 'unknown')
             if kinds=={'generated'}:content='generated'
             elif 'generated' in kinds:content='mixed'
     if is_voice:content='generated' if content=='generated' else 'mixed'

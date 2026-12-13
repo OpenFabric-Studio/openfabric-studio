@@ -64,6 +64,7 @@ function safeError(cause: unknown): string {
   if (code === 'music_lora_name_unavailable') return t('musicLora.errors.nameUnavailable')
   if (code === 'music_training_planner_exists') return t('musicLora.missingAr.exists')
   if (code === 'music_training_planner_source_unavailable' || code === 'music_training_planner_request_invalid') return t('musicLora.missingAr.sourceUnavailable')
+  if (code === 'music_training_track_license_restricted' || code === 'stable_lora_track_license_restricted') return t('musicLora.errors.licenseRestricted')
   return t(['music_training_busy', 'module_setup_busy', 'music_queue_busy'].includes(code) ? 'musicLora.errors.busy' : code === 'music_training_dataset_invalid' ? 'musicLora.errors.track' : 'musicLora.modelTraining.error')
 }
 const poll = createPollingLoop(async context => {

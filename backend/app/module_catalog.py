@@ -31,7 +31,7 @@ from .module_runtime import configured_targets, RuntimeEvidence, runtime_status,
 from .job_lifecycle import run_owned_thread
 
 CATALOG_VERSION = 'openfabric-modules-3'
-MODULE_IDS: tuple[ModuleId, ...] = ('ace_step', 'yue2', 'stable_audio3', 'speech', 'singing', 'separation', 'video', 'media', 'transcription', 'source_import', 'ebooks', 'kokoro', 'chatterbox', 'wan22', 'rvc', 'speaker_review', 'music_dsp', 'music_beats')
+MODULE_IDS: tuple[ModuleId, ...] = ('ace_step', 'yue2', 'stable_audio3', 'ace_music', 'speech', 'singing', 'separation', 'video', 'media', 'transcription', 'source_import', 'ebooks', 'kokoro', 'chatterbox', 'wan22', 'rvc', 'speaker_review', 'music_dsp', 'music_beats')
 DEPENDENCY_ONLY_MODULES = frozenset({'speaker_review'})
 AUTOMATIC_MUSIC_MODELS = frozenset({'ace_step', 'stable_audio3'})
 REINSTALLABLE_MODULES: frozenset[ModuleId] = frozenset({'ace_step', 'separation', 'speech', 'singing', 'stable_audio3', 'kokoro', 'chatterbox', 'wan22', 'rvc'})
@@ -42,6 +42,7 @@ ENGINE_FOLDERS: Mapping[ModuleId, str] = {
     'kokoro': 'kokoro', 'chatterbox': 'chatterbox', 'wan22': 'mlx-video', 'rvc': 'rvc',
     'speaker_review': 'SpeakerReview',
     'stable_audio3': 'stable-audio-3',
+    'ace_music': 'ACE-Music-V1-Flash',
     'music_dsp': 'music-dsp',
     'music_beats': 'MusicBeats',
 }
@@ -79,6 +80,7 @@ DEFINITIONS: Mapping[ModuleId, ModuleDefinition] = {
     'chatterbox': ModuleDefinition('chatterbox', 'Chatterbox', 'Zero-shot voice clone from Chatterbox (MIT, Resemble AI). Original and multilingual can use cuda, cpu, or mps. Turbo is not a Mac path.', ('media',), ('pyproject.toml', 'src/chatterbox/tts.py'), ('chatterbox-tts',), None, 'Clone the pinned Chatterbox checkout with ./setup_chatterbox.sh or Settings. Weights are not downloaded. Turbo is not called and is not claimed to work on a Mac. This does not replace GPT-SoVITS.', 'https://github.com/resemble-ai/chatterbox'),
     'wan22': ModuleDefinition('wan22', 'Wan 2.2 5B', 'Text and image to video with Wan 2.2 TI2V-5B through mlx-video on Apple Silicon. 14B, S2V, and Animate are not wired.', ('media',), ('pyproject.toml', 'mlx_video/models/wan_2/generate.py'), ('mlx-video',), None, 'Clone the pinned mlx-video checkout with ./setup_wan22.sh or Settings. Apple Silicon only. OpenFabric does not download Wan 2.2 TI2V-5B weights and does not set up 14B, S2V, or Animate.', 'https://github.com/Blaizzy/mlx-video'),
     'rvc': ModuleDefinition('rvc', 'RVC', 'Timbre conversion with RVC (MIT). On a Mac this is CPU, not GPU. Seed-VC singing stays separate.', ('media',), ('webui.py', 'infer'), ('torch', 'soundfile', 'librosa', 'faiss-cpu', 'transformers'), None, 'Clone the pinned RVC checkout with ./setup_rvc.sh or Settings and install CPU packages from PyPI. HuBERT, RMVPE, and trained voices are not downloaded. On a Mac this does not use the GPU. Seed-VC is unchanged.', 'https://github.com/RVC-Project/Retrieval-based-Voice-Conversion-WebUI'),
+    'ace_music': ModuleDefinition('ace_music', 'ACE Music V1 Flash', 'Whole-song generation with ACE-Music-V1-Flash. Up to 10 min, 48kHz stereo, 30 languages. Apple Silicon MLX 4-bit only in this integration.', ('media',), ('Cargo.toml', 'src/crates/acemusic/src/main.rs', 'pyproject.toml', 'acemusic/__init__.py'), ('uv',), None, 'Clone the ACE-Music repository at the pinned release, build the native CLI, install the Python MLX environment, and download the reviewed model weights. Apple Silicon only. Model weights use the ACE Music v1 Flash Community License.', 'https://github.com/ACE-Music/ACE-Music-V1-Flash'),
 }
 
 
@@ -115,6 +117,7 @@ def configured_environment() -> ModuleEnvironment:
         'kokoro': config.KOKORO_DIR, 'chatterbox': config.CHATTERBOX_DIR, 'wan22': config.WAN22_DIR,
         'rvc': config.RVC_DIR,
         'stable_audio3': config.STABLE_AUDIO3_DIR,
+        'ace_music': config.ACE_MUSIC_DIR,
     }
     if speaker_python := os.environ.get('OPENFABRIC_SPEAKER_REVIEW_PYTHON'):
         interpreter = Path(speaker_python).expanduser()
@@ -159,7 +162,7 @@ def platform_key(environment: ModuleEnvironment) -> str:
 
 
 def supported(identifier: ModuleId, environment: ModuleEnvironment) -> bool:
-    if identifier in ('video', 'wan22', 'stable_audio3', 'music_dsp'):
+    if identifier in ('video', 'wan22', 'stable_audio3', 'music_dsp', 'ace_music'):
         return platform_key(environment) == 'darwin-arm64'
     if identifier == 'singing':
         return platform_key(environment) in ('darwin-arm64', 'linux-x64', 'win32-x64')

@@ -8,7 +8,7 @@ from pydantic import ConfigDict, Field, StrictBool, model_validator
 from .contracts import Contract
 from .module_contracts import LicenseScope, LicenseSourceUrl
 
-MusicTermsEngine = Literal['ace_step', 'yue2', 'stable_audio3']
+MusicTermsEngine = Literal['ace_step', 'yue2', 'stable_audio3', 'ace_music']
 MusicTermsOperation = Literal['setup', 'generation', 'training', 'transcription']
 TermsDigest = Annotated[str, Field(min_length=64, max_length=64, pattern=r'^[0-9a-f]{64}$')]
 TermsRevision = Annotated[int, Field(ge=0, le=9_007_199_254_740_991, strict=True)]

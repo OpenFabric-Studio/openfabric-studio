@@ -10,7 +10,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
-from . import config, local_music_runtime, music_lora, music_conditioning, song_capabilities, song_from_beat
+from . import ace_music_runtime, config, local_music_runtime, music_lora, music_conditioning, song_capabilities, song_from_beat
 from .contracts import JsonObject
 from .generation_contracts import AceGenerationSettings, YueGenerationSettings
 from .local_music_contracts import LocalMusicError, LocalMusicRequest
@@ -19,8 +19,9 @@ from .module_evidence import environment_fingerprint, environment_verified
 from .module_runtime import RuntimeEvidence, RuntimeTarget, runtime_status
 from .music_lora_contracts import MusicAdapter, MusicLoraError
 from .queued_music_source_contracts import QueuedMusicSource
+from .ace_music_contracts import AceMusicRequest
 from .music_queue_contracts import (
-    MusicQueueAceRequest, MusicQueueAdjustment, MusicQueueBrief, MusicQueueCatalog,
+    MusicQueueAceMusicRequest, MusicQueueAceRequest, MusicQueueAdjustment, MusicQueueBrief, MusicQueueCatalog,
     MusicQueueEngine, MusicQueueEngineSelection, MusicQueueModelPlan,
     MusicQueueNormalizedItem, MusicQueuePayload, MusicQueuePreview, MusicQueuePreviewRequest,
     MusicQueueReadiness, MusicQueueStableRequest, MusicQueueYueRequest,
@@ -31,7 +32,7 @@ from .orchestrator.manager import manager
 from .orchestrator.state import ModelStatus
 from .yue_contracts import YueOptions, YueSubmitRequest
 
-ENGINES: tuple[MusicQueueEngine, ...] = ('ace_step', 'yue2', 'stable_audio3')
+ENGINES: tuple[MusicQueueEngine, ...] = ('ace_step', 'yue2', 'stable_audio3', 'ace_music')
 _WEIGHT_NAMES = ('model.safetensors', 'pytorch_model.bin', 'diffusion_pytorch_model.safetensors',
                  'diffusion_pytorch_model.bin')
 _object = TypeAdapter(JsonObject)
@@ -100,6 +101,11 @@ def _weights_ready(environment: ModuleEnvironment, selection: MusicQueueEngineSe
             f'yue2-3b-{selection.precision}.gguf', 'yue2-vae-f16.gguf',
             'sidecars/yue2-model-config.json', 'sidecars/yue2-generation-config.json',
             'sidecars/yue2-qwen.tiktoken', 'sidecars/yue2-vae-config.json')))
+    if selection.engine == 'ace_music':
+        models = environment.paths['ace_music'] / 'models'
+        return _present((models / 'lm-mlx-4bit' / 'model.safetensors',
+            models / 'dit' / 'weights.safetensors', models / 'decoder' / 'weights.safetensors',
+            models / 'drafter' / 'model.safetensors'))
     return _present(local_music_runtime.weight_paths(environment, selection.engine, selection.variant))
 
 
@@ -159,6 +165,15 @@ async def catalog(environment: ModuleEnvironment | None = None) -> MusicQueueCat
                  'music_queue_weights_missing' if not status.weights_ready else '')
         engines.append(MusicQueueReadiness(engine=status.id, supported=status.supported, installed=status.installed,
             weights_ready=status.weights_ready, managed_status='one_shot', ready=not error, error_code=error))
+    # ACE Music is a one-shot subprocess engine, not a persistent managed service.
+    ace_music_supported, ace_music_installed, _ = ace_music_runtime.engine_status(env)
+    ace_music_weights = ace_music_installed and _weights_ready(env, MusicQueueEngineSelection(engine='ace_music'))
+    ace_music_error = ('music_queue_runtime_unsupported' if not ace_music_supported else
+        'music_queue_engine_not_installed' if not ace_music_installed else
+        'music_queue_weights_missing' if not ace_music_weights else '')
+    engines.append(MusicQueueReadiness(engine='ace_music', supported=ace_music_supported,
+        installed=ace_music_installed, weights_ready=ace_music_weights, managed_status='one_shot',
+        ready=not ace_music_error, error_code=ace_music_error))
     return MusicQueueCatalog(engines=engines, adapters=music_lora.list_adapters().adapters)
 
 
@@ -217,6 +232,10 @@ def _payload(brief: MusicQueueBrief, selection: MusicQueueEngineSelection, durat
         raise ValueError('music_queue_prompt_too_long')
     if isinstance(selection.conditioning, (AceCompleteConditioning, AceLegoConditioning)):
         raise ValueError('conditioning_task_unsupported')
+    if selection.engine == 'ace_music':
+        return MusicQueueAceMusicRequest(engine='ace_music', request=AceMusicRequest(
+            engine='ace_music', title=brief.title, prompt=prompt, lyrics=brief.lyrics,
+            duration_seconds=duration if duration is not None else brief.duration_seconds, seed=0))
     request = LocalMusicRequest(engine=selection.engine, title=brief.title, prompt=prompt, lyrics=brief.lyrics,
         duration_seconds=duration if duration is not None else brief.duration_seconds,
         seed=0, variant=selection.variant, adapter=selection.adapter, conditioning=selection.conditioning)
@@ -248,7 +267,7 @@ async def preview(request: MusicQueuePreviewRequest, environment: ModuleEnvironm
             readiness.ready = False
             readiness.error_code = 'music_queue_weights_missing'
         mode: Literal['target', 'model_led'] = 'model_led' if selection.engine == 'yue2' or ace is not None else 'target'
-        cap = 300 if selection.engine == 'ace_step' else 120 if selection.variant == 'small-music' else 380
+        cap = 300 if selection.engine == 'ace_step' else 600 if selection.engine == 'ace_music' else 120 if selection.variant == 'small-music' else 380
         duration = None if selection.engine == 'yue2' or ace is not None else min(brief.duration_seconds, cap)
         error = ('music_queue_yue_vocals_required' if selection.engine == 'yue2' and brief.instrumental else
                  'music_queue_yue_lyrics_required' if selection.engine == 'yue2' and not brief.lyrics.strip() else
@@ -265,6 +284,9 @@ async def preview(request: MusicQueuePreviewRequest, environment: ModuleEnvironm
                 requested=str(brief.duration_seconds), effective=str(duration)))
         if selection.engine == 'stable_audio3':
             model.warnings.append('music_queue_one_shot_reload')
+        if selection.engine == 'ace_music':
+            model.warnings.append('music_queue_one_shot_reload')
+            model.warnings.append('ace_music_duration_target')
         if selection.engine == 'yue2':
             model.warnings.append('music_queue_yue_model_led_duration')
         if not error:

@@ -185,7 +185,7 @@ it.each(['stable-audio3'])('opens %s without starting or stopping another engine
 
 it('offers only supported generation and training routes', async () => {
   const { node, router } = await mount('/music')
-  expect([...node.querySelectorAll('a[data-model]')].map(link => link.getAttribute('data-model'))).toEqual(['stable_audio3', 'openrouter'])
+  expect([...node.querySelectorAll('a[data-model]')].map(link => link.getAttribute('data-model'))).toEqual(['stable_audio3', 'ace_music', 'openrouter'])
   expect(router.hasRoute('heartmula')).toBe(false)
   expect(router.hasRoute('music-lora-heartmula')).toBe(false)
 })

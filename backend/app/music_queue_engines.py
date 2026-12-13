@@ -10,7 +10,8 @@ import httpx
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, TypeAdapter
 
-from . import ace_jobs, config, local_music, music_queue_ownership as ownership, native_yue, resource_admission, video_jobs, yue_jobs, song_capabilities, song_from_beat
+from . import ace_jobs, ace_music_jobs, config, local_music, music_queue_ownership as ownership, native_yue, resource_admission, video_jobs, yue_jobs, song_capabilities, song_from_beat
+from .ace_music_contracts import AceMusicError
 from .contracts import JsonObject, SavedTrack
 from .generation_contracts import AceGenerationSettings
 from .local_music_contracts import LocalMusicError
@@ -100,6 +101,8 @@ def _task(item: MusicQueueItem) -> asyncio.Task[None] | None:
         return ace_jobs._tasks.get(identifier)
     if item.engine == 'yue2':
         return yue_jobs._tasks.get(identifier)
+    if item.engine == 'ace_music':
+        return ace_music_jobs._tasks.get(identifier)
     return local_music._tasks.get(identifier)
 
 
@@ -140,12 +143,18 @@ def inspect_child(item: MusicQueueItem) -> EngineResult | None:
             if identifier in yue_jobs._leases or native_yue._quarantined or yue.status == 'stopping':
                 return EngineResult('blocked', _tracks(item, tracks), 'music_queue_cleanup_failed')
             return _terminal(item, yue.status, tracks, yue.error_code)
+        if item.engine == 'ace_music':
+            ace_music = ace_music_jobs.get(identifier)
+            tracks = [ace_music.track] if ace_music.track is not None else []
+            if identifier in ace_music_jobs._unverified:
+                return EngineResult('blocked', _tracks(item, tracks), 'music_queue_cleanup_failed')
+            return _terminal(item, ace_music.status, tracks, ace_music.error_code or '')
         local = local_music.get(identifier)
         tracks = [local.track] if local.track is not None else []
         if identifier in local_music._unverified:
             return EngineResult('blocked', _tracks(item, tracks), 'music_queue_cleanup_failed')
         return _terminal(item, local.status, tracks, local.error_code or '')
-    except (HTTPException, LocalMusicError) as error:
+    except (HTTPException, LocalMusicError, AceMusicError) as error:
         status = error.status_code if isinstance(error, HTTPException) else error.status
         if status == 404:
             return EngineResult('interrupted', item.tracks, 'music_queue_child_missing')
@@ -331,6 +340,16 @@ class EngineSession:
             except Exception as error:
                 logger.exception('Queue YuE submission could not be proven')
                 raise MusicQueueError('music_queue_submission_interrupted', 503) from error
+        elif payload.engine == 'ace_music':
+            if payload.request.seed is not None and payload.request.seed != item.resolved_seed:
+                raise MusicQueueError('music_queue_plan_invalid', 422)
+            try:
+                identifier = ace_music_jobs.submit(payload.request).id
+            except AceMusicError as error:
+                raise MusicQueueError(error.code, error.status) from error
+            except Exception as error:
+                logger.exception('Queue ACE Music submission could not be proven')
+                raise MusicQueueError('music_queue_submission_interrupted', 503) from error
         else:
             if payload.request.seed != item.resolved_seed:
                 raise MusicQueueError('music_queue_plan_invalid', 422)
@@ -409,6 +428,8 @@ class EngineSession:
                 await ace_jobs.cancel(identifier)
             elif item.engine == 'yue2':
                 await yue_jobs.cancel(identifier)
+            elif item.engine == 'ace_music':
+                ace_music_jobs.cancel(identifier)
             else:
                 await local_music.cancel(identifier)
             result = await self._wait(item, _CANCEL_SECONDS)
@@ -435,13 +456,16 @@ class EngineSession:
                 await ace_jobs.retry_save(identifier)
             elif item.engine == 'yue2':
                 yue_jobs.recover()
+            elif item.engine == 'ace_music':
+                ace_music_jobs.recover()
             else:
                 await local_music.recover()
-        except (HTTPException, LocalMusicError) as error:
+        except (HTTPException, LocalMusicError, AceMusicError) as error:
             missing = (isinstance(error, HTTPException) and
                 (error.status_code == 409 and error.detail == 'no_results_to_retry' or
                  error.status_code == 404 and error.detail == 'job_not_found') or
-                isinstance(error, LocalMusicError) and error.status == 404 and error.code == 'local_music_job_not_found')
+                isinstance(error, LocalMusicError) and error.status == 404 and error.code == 'local_music_job_not_found' or
+                isinstance(error, AceMusicError) and error.status == 404 and error.code == 'ace_music_job_not_found')
             if not missing:
                 raise
             self._children.pop(item.id, None)

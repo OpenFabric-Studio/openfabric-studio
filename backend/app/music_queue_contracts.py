@@ -6,6 +6,7 @@ from typing import Annotated, Literal, Self, TypeAlias
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .contracts import Contract, SavedTrack
+from .ace_music_contracts import AceMusicRequest
 from .generation_contracts import AceGenerationSettings
 from .local_music_contracts import LocalMusicRequest
 from .music_lora_contracts import MusicAdapter, MusicAdapterSelection
@@ -14,7 +15,7 @@ from .queued_music_source_contracts import QueuedMusicSource
 from .song_from_beat_contracts import AceMusicConditioning
 from .yue_contracts import YueSubmitRequest
 
-MusicQueueEngine = Literal['ace_step', 'yue2', 'stable_audio3']
+MusicQueueEngine = Literal['ace_step', 'yue2', 'stable_audio3', 'ace_music']
 MusicQueueId = Annotated[str, Field(pattern=r'^[0-9a-f]{32}$')]
 MusicQueueFingerprint = Annotated[str, Field(pattern=r'^[0-9a-f]{64}$')]
 MusicQueueSeed = Annotated[int, Field(ge=0, le=2147483647, strict=True)]
@@ -82,7 +83,7 @@ class MusicQueueEngineSelection(MusicQueueContract):
 
 class MusicQueuePreviewRequest(MusicQueueContract):
     brief: MusicQueueBrief
-    selections: list[MusicQueueEngineSelection] = Field(min_length=1, max_length=3)
+    selections: list[MusicQueueEngineSelection] = Field(min_length=1, max_length=4)
 
     @model_validator(mode='after')
     def unique_engines(self) -> Self:
@@ -104,7 +105,7 @@ class MusicQueueReadiness(MusicQueueContract):
 
 
 class MusicQueueCatalog(MusicQueueContract):
-    engines: list[MusicQueueReadiness] = Field(max_length=3)
+    engines: list[MusicQueueReadiness] = Field(max_length=4)
     adapters: list[MusicAdapter] = Field(default_factory=list, max_length=1000)
 
 
@@ -150,8 +151,19 @@ class MusicQueueStableRequest(MusicQueueContract):
         return self
 
 
+class MusicQueueAceMusicRequest(MusicQueueContract):
+    engine: Literal['ace_music']
+    request: AceMusicRequest
+
+    @model_validator(mode='after')
+    def matching_engine(self) -> Self:
+        if self.request.engine != self.engine:
+            raise ValueError('music_queue_payload_engine_mismatch')
+        return self
+
+
 MusicQueuePayload: TypeAlias = Annotated[
-    MusicQueueAceRequest | MusicQueueYueRequest | MusicQueueStableRequest,
+    MusicQueueAceRequest | MusicQueueYueRequest | MusicQueueStableRequest | MusicQueueAceMusicRequest,
     Field(discriminator='engine'),
 ]
 
@@ -179,8 +191,8 @@ class MusicQueueNormalizedItem(MusicQueueContract):
 
 class MusicQueuePreview(MusicQueueContract):
     brief: MusicQueueBrief
-    selections: list[MusicQueueEngineSelection] = Field(min_length=1, max_length=3)
-    models: list[MusicQueueModelPlan] = Field(min_length=1, max_length=3)
+    selections: list[MusicQueueEngineSelection] = Field(min_length=1, max_length=4)
+    models: list[MusicQueueModelPlan] = Field(min_length=1, max_length=4)
     items: list[MusicQueueNormalizedItem] = Field(max_length=32)
     total_items: int = Field(ge=1, le=32)
     can_enqueue: bool
@@ -204,8 +216,8 @@ class MusicQueueBatch(MusicQueueContract):
     id: MusicQueueId
     created_at: str = Field(min_length=1, max_length=64)
     brief: MusicQueueBrief
-    selections: list[MusicQueueEngineSelection] = Field(min_length=1, max_length=3)
-    models: list[MusicQueueModelPlan] = Field(min_length=1, max_length=3)
+    selections: list[MusicQueueEngineSelection] = Field(min_length=1, max_length=4)
+    models: list[MusicQueueModelPlan] = Field(min_length=1, max_length=4)
     preview_fingerprint: MusicQueueFingerprint
     items: list[MusicQueueItem] = Field(max_length=1000)
 

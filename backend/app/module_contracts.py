@@ -10,7 +10,7 @@ from .contracts import Contract
 from .music_training_contracts import MusicTrainingEngine
 from .stable_lora_contracts import StableLoraVariant
 
-ModuleId = Literal['ace_step', 'yue2', 'stable_audio3', 'speech', 'singing', 'separation', 'video', 'media', 'transcription', 'source_import', 'ebooks', 'kokoro', 'chatterbox', 'wan22', 'rvc', 'speaker_review', 'music_dsp', 'music_beats']
+ModuleId = Literal['ace_step', 'yue2', 'stable_audio3', 'ace_music', 'speech', 'singing', 'separation', 'video', 'media', 'transcription', 'source_import', 'ebooks', 'kokoro', 'chatterbox', 'wan22', 'rvc', 'speaker_review', 'music_dsp', 'music_beats']
 ModuleState = Literal['unsupported', 'missing', 'partial', 'installed', 'ready']
 ModuleActionKind = Literal['install', 'download', 'manual', 'verify', 'restart']
 ModuleJobState = Literal['queued', 'running', 'completed', 'awaiting_manual', 'failed', 'cancelled', 'interrupted']
