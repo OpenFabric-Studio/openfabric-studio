@@ -6,10 +6,13 @@ survive a simulated restart, and only verified recovery may clear it.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import os
 import tempfile
+import threading
 import time
 import unittest
-from collections.abc import Coroutine
+from collections.abc import Callable, Coroutine
 from pathlib import Path
 from typing import Any, TypeVar
 from unittest.mock import patch
@@ -32,6 +35,9 @@ from app.ace_music_jobs import (
     work_busy,
 )
 from app.gpu_lease import gpu_lease
+from app.loop_isolation import scoped_admission_lock
+from app.module_ace_music import AceMusicReadiness
+from app.module_catalog import ModuleEnvironment
 from app.resource_admission import ResourceBusyError, reserve_native
 from app.stems import gpu_lock
 
@@ -60,12 +66,28 @@ class AdmissionTest(unittest.TestCase):
         db.get_db().commit()
         jobs_module._unverified.clear()
         jobs_module._closing = False
+        # Event-loop isolation: this test's loops get a fresh admission lock
+        # instance; the production lock object is restored afterwards.
+        self._lock_stack = contextlib.ExitStack()
+        self.addCleanup(self._lock_stack.close)
+        self._lock_stack.enter_context(scoped_admission_lock())
+        self._tmp = tempfile.TemporaryDirectory()
+        # F03: submission admission now runs the authoritative typed
+        # readiness evaluator against real filesystem evidence, so every
+        # admission test needs a fully verified engine fixture.
+        from app.module_ace_music_test import build_ready_engine
+        self.fixture = build_ready_engine(Path(self._tmp.name) / 'ready')
+        import app.config as config_module
+        import app.module_ace_music as ace_music_module
         self._patch(
             patch.object(runtime_module, 'engine_status', return_value=(True, True, None)),
             # Terms admission has dedicated tests; these focus on resource admission.
             patch('app.music_terms.require', return_value=None),
             patch.object(jobs_module, '_schedule', lambda job: None),
             patch.object(jobs_module, 'available_bytes', lambda path: 64 * 1024 * _MiB),
+            patch.object(config_module, 'ACE_MUSIC_DIR', self.fixture.engine),
+            patch.dict(os.environ, {'OPENFABRIC_MODULE_ROOT': str(self.fixture.engine.parent.parent)}),
+            patch.object(ace_music_module, 'SOURCE_COMMIT', self.fixture.commit),
         )
 
     def _patch(self, *patchers: object) -> None:
@@ -78,6 +100,7 @@ class AdmissionTest(unittest.TestCase):
         jobs_module._unverified.clear()
         db.get_db().execute('DELETE FROM ace_music_jobs')
         db.get_db().commit()
+        self._tmp.cleanup()
 
     def _run(self, coro: Coroutine[Any, Any, _T]) -> _T:
         return asyncio.run(coro)
@@ -183,15 +206,17 @@ class AdmissionTest(unittest.TestCase):
         self._assert_rejected(self._gpu_lock_held_body(), 'ace_music_busy')
 
     async def _unsupported_body(self) -> None:
-        with patch.object(runtime_module, 'engine_status', return_value=(False, False, 'no')):
+        import app.module_ace_music as ace_music_module
+        with patch.object(ace_music_module, 'supported', return_value=False):
             await submit(_request())
 
     def test_rejected_on_unsupported_platform(self) -> None:
         self._assert_rejected(self._unsupported_body(), 'ace_music_runtime_unsupported')
 
     async def _not_installed_body(self) -> None:
-        with patch.object(runtime_module, 'engine_status', return_value=(True, False, 'no')):
-            await submit(_request())
+        import app.module_ace_music as ace_music_module
+        ace_music_module.receipt_path(self.fixture.engine).unlink()
+        await submit(_request())
 
     def test_rejected_when_engine_not_installed(self) -> None:
         self._assert_rejected(self._not_installed_body(), 'ace_music_engine_not_installed')
@@ -344,6 +369,198 @@ class AdmissionTest(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 'ace_music_quarantine')
         # ACE Music's own machinery stays exempt from its own bookkeeping.
         require_accelerator_available(engine='ace_music')
+
+
+async def _blocked_waiter(lock: asyncio.Lock) -> None:
+    """Acquire the lock once its current holder releases it."""
+    async with lock:
+        pass
+
+
+class AsyncAdmissionIsolationTest(unittest.TestCase):
+    """v4.1: async admission correctness and event-loop isolation.
+
+    Expensive verification runs off the event loop and outside the shared
+    admission lock; the bounded identity recheck inside the lock rejects
+    evidence that changed since the expensive pass. Every test runs on its
+    own event loop with a scoped admission lock (loop_isolation.py), and
+    synchronization uses controlled events and deterministic yields, never
+    arbitrary sleeps.
+    """
+
+    def setUp(self) -> None:
+        db.get_db()
+        db.get_db().execute('DELETE FROM ace_music_jobs')
+        db.get_db().commit()
+        jobs_module._unverified.clear()
+        jobs_module._closing = False
+        self._lock_stack = contextlib.ExitStack()
+        self.addCleanup(self._lock_stack.close)
+        self._lock_stack.enter_context(scoped_admission_lock())
+        self._tmp = tempfile.TemporaryDirectory()
+        from app.module_ace_music_test import build_ready_engine
+        self.fixture = build_ready_engine(Path(self._tmp.name) / 'ready')
+        import app.config as config_module
+        import app.module_ace_music as ace_music_module
+        for patcher in (
+            patch.object(runtime_module, 'engine_status', return_value=(True, True, None)),
+            patch('app.music_terms.require', return_value=None),
+            patch.object(jobs_module, '_schedule', lambda job: None),
+            patch.object(jobs_module, 'available_bytes', lambda path: 64 * 1024 * _MiB),
+            patch.object(config_module, 'ACE_MUSIC_DIR', self.fixture.engine),
+            patch.dict(os.environ, {'OPENFABRIC_MODULE_ROOT': str(self.fixture.engine.parent.parent)}),
+            patch.object(ace_music_module, 'SOURCE_COMMIT', self.fixture.commit),
+        ):
+            patcher.start()  # type: ignore[attr-defined]
+            self.addCleanup(patcher.stop)  # type: ignore[attr-defined]
+
+    def tearDown(self) -> None:
+        jobs_module._closing = False
+        jobs_module._unverified.clear()
+        db.get_db().execute('DELETE FROM ace_music_jobs')
+        db.get_db().commit()
+        self._tmp.cleanup()
+
+    def _run(self, coro: Coroutine[Any, Any, _T]) -> _T:
+        return asyncio.run(coro)
+
+    def _queued_rows(self) -> int:
+        import json
+        rows = db.get_db().execute('SELECT payload_json FROM ace_music_jobs').fetchall()
+        return sum(1 for row in rows if json.loads(row[0]).get('status') == 'queued')
+
+    def _stale_verifier(self, started: threading.Event,
+                        proceed: threading.Event) -> Callable[..., AceMusicReadiness]:
+        """Wrap the real evaluator: verify, signal, then wait for release.
+
+        The result is captured *before* the signal, so whatever evidence
+        changes while the verifier waits reaches the lock as a stale
+        "permitted" answer — exactly the race the bounded recheck must catch.
+        """
+        import app.module_ace_music as ace_music_module
+        real = ace_music_module.evaluate_readiness
+
+        def stale(environment: ModuleEnvironment, *, strict: bool = True) -> AceMusicReadiness:
+            result = real(environment, strict=strict)
+            started.set()
+            proceed.wait(timeout=30)
+            return result
+
+        return stale
+
+    # ------------------------------------------------------------------
+    # Expensive verification never blocks the event loop.
+    # ------------------------------------------------------------------
+
+    async def _responsive_body(self) -> None:
+        import app.module_ace_music as ace_music_module
+        started = threading.Event()
+        proceed = threading.Event()
+        spins = 0
+        stop = asyncio.Event()
+
+        async def spin() -> None:
+            nonlocal spins
+            while not stop.is_set():
+                spins += 1
+                await asyncio.sleep(0)
+
+        with patch.object(ace_music_module, 'evaluate_readiness',
+                          self._stale_verifier(started, proceed)):
+            spinner = asyncio.create_task(spin())
+            task = asyncio.create_task(submit(_request()))
+            # Controlled bridge: the main coroutine parks on an executor
+            # thread, leaving the event loop free for unrelated work while
+            # the worker thread sits inside the (blocking) verification.
+            await asyncio.to_thread(started.wait, 30)
+            self.assertTrue(started.is_set())
+            observed_spins = spins
+            proceed.set()
+            job = await task
+            stop.set()
+            await spinner
+        self.assertIsInstance(job, AceMusicJob)
+        self.assertGreater(observed_spins, 0)
+
+    def test_expensive_verification_does_not_block_event_loop(self) -> None:
+        self._run(self._responsive_body())
+
+    # ------------------------------------------------------------------
+    # Evidence that changes during verification rejects the submission.
+    # ------------------------------------------------------------------
+
+    async def _identity_change_body(self) -> None:
+        import app.module_ace_music as ace_music_module
+        started = threading.Event()
+        proceed = threading.Event()
+        with patch.object(ace_music_module, 'evaluate_readiness',
+                          self._stale_verifier(started, proceed)):
+            task = asyncio.create_task(submit(_request()))
+            await asyncio.to_thread(started.wait, 30)
+            receipt = ace_music_module.load_receipt(self.fixture.engine)
+            assert receipt is not None
+            ace_music_module.write_receipt(
+                self.fixture.engine, receipt.model_copy(update={'source_commit': 'f' * 40}))
+            proceed.set()
+            with self.assertRaises(AceMusicError) as ctx:
+                await task
+        self.assertEqual(ctx.exception.code, 'ace_music_engine_not_installed')
+        self.assertEqual(self._queued_rows(), 0)
+
+    def test_identity_change_during_verification_prevents_generation(self) -> None:
+        self._run(self._identity_change_body())
+
+    async def _quarantine_change_body(self) -> None:
+        import app.module_ace_music as ace_music_module
+        started = threading.Event()
+        proceed = threading.Event()
+        with patch.object(ace_music_module, 'evaluate_readiness',
+                          self._stale_verifier(started, proceed)):
+            task = asyncio.create_task(submit(_request()))
+            await asyncio.to_thread(started.wait, 30)
+            _record(AceMusicJob(id='c' * 32, status='failed', created_at='now',
+                                request=_request(), effective_seed=1, stage='finished'))
+            _quarantine('c' * 32)
+            proceed.set()
+            with self.assertRaises(AceMusicError) as ctx:
+                await task
+        self.assertEqual(ctx.exception.code, 'ace_music_worker_unverified')
+        _clear_quarantine('c' * 32)
+        self.assertEqual(self._queued_rows(), 0)
+
+    def test_quarantine_during_verification_prevents_generation(self) -> None:
+        self._run(self._quarantine_change_body())
+
+    # ------------------------------------------------------------------
+    # Sequential event loops never poison the shared admission lock.
+    # ------------------------------------------------------------------
+
+    async def _loop_with_waiter_body(self) -> None:
+        from app import resource_admission
+        lock = resource_admission.admission_lock
+        async with lock:
+            waiter = asyncio.create_task(_blocked_waiter(lock))
+            # Deterministic yield: the waiter reaches its blocked acquire
+            # (and binds the lock to this loop) before the holder releases.
+            await asyncio.sleep(0)
+            self.assertFalse(waiter.done())
+        await waiter  # the release wakes it; drained before the loop closes
+
+    def test_sequential_event_loops_do_not_poison_admission_lock(self) -> None:
+        from app import resource_admission
+        outer = resource_admission.admission_lock
+        # Loop A forces a real waiter, binding its scoped lock to loop A.
+        with scoped_admission_lock() as first:
+            self.assertIsNot(first, outer)
+            self._run(self._loop_with_waiter_body())
+        # The original object is restored after each scope.
+        self.assertIs(resource_admission.admission_lock, outer)
+        # Loop B gets its own fresh instance: no cross-loop lock error.
+        with scoped_admission_lock() as second:
+            self.assertIsNot(second, first)
+            self.assertIsNot(second, outer)
+            self._run(self._loop_with_waiter_body())
+        self.assertIs(resource_admission.admission_lock, outer)
 
 
 if __name__ == '__main__':

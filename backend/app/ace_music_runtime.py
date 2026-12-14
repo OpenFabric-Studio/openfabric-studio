@@ -31,7 +31,6 @@ from .ace_music_contracts import (
 )
 from .contracts import Contract
 from .module_catalog import ModuleEnvironment, configured_environment, engine_python, supported
-from .module_evidence import environment_verified
 from .video_process import WorkerIdentity
 
 logger = logging.getLogger(__name__)
@@ -217,22 +216,21 @@ def resolve_paths(environment: ModuleEnvironment | None = None) -> AceMusicRunti
 
 
 def engine_status(environment: ModuleEnvironment | None = None) -> tuple[bool, bool, str]:
-    """Return (supported, installed, detail) for the engine status endpoint."""
-    env = environment or configured_environment()
-    is_supported = supported('ace_music', env)
-    if not is_supported:
-        return False, False, 'This integration requires Apple Silicon macOS.'
-    engine_root = env.paths['ace_music']
-    installed = environment_verified(env, 'ace_music')
-    if not installed:
-        return True, False, 'Install and verify the engine in Settings → Setup & modules.'
-    binary = engine_root / 'target' / 'release' / 'acemusic'
-    if not binary.is_file():
-        return True, False, 'Native CLI not built. Run setup to compile the Rust binary.'
+    """Return (supported, installed, detail) for the engine status endpoint.
+
+    Delegates to the authoritative typed readiness evaluation in bounded
+    (non-strict) mode: status polling never rehashes large files.
+    """
     from . import module_ace_music
-    weights_ready = module_ace_music.weights_ready(env)
-    if not weights_ready:
-        return True, True, 'Engine installed. Model weights are missing or unverified; run setup with downloads.'
+    env = environment or configured_environment()
+    readiness = module_ace_music.evaluate_readiness(env, strict=False)
+    if not readiness.platform_supported:
+        return False, False, 'This integration requires Apple Silicon macOS.'
+    if not readiness.generation_permitted:
+        detail = module_ace_music.READINESS_DETAILS.get(
+            readiness.error_code,
+            'The ACE Music engine is not ready to generate. Re-run setup in Settings → Setup & modules.')
+        return True, readiness.receipt_verified, detail
     return True, True, 'Engine and weights ready. Audio quality requires an actual generation.'
 
 
@@ -437,7 +435,14 @@ def classify_readiness(
     backend/precision settings OpenFabric does not accept.
     """
     if not status.running:
-        raise AceMusicError('ace_music_start_failed', 502)
+        # The not-running form carries only running+host. A mismatched host
+        # is not our service; a matching host is the transient pre-listener
+        # state (running:false -> warming -> ready). The owned supervisor's
+        # liveness and the startup deadline bound that wait; this probe alone
+        # never fails the startup.
+        if status.host != announced.url:
+            raise AceMusicError('ace_music_worker_unverified', 503)
+        return 'warming'
     if status.host != announced.url:
         raise AceMusicError('ace_music_worker_unverified', 503)
     if status.generating:
@@ -450,6 +455,35 @@ def classify_readiness(
             or status.precision != int(RUNTIME_BITS)):
         raise AceMusicError('ace_music_runtime_unsupported', 502)
     return 'ready'
+
+
+StartupStage = Literal['awaiting_announcement', 'warming', 'ready']
+
+
+def startup_stage(
+    *,
+    service_exited: bool,
+    deadline_passed: bool,
+    announced: AceMusicServiceAnnouncement | None,
+    classification: Literal['ready', 'warming'] | None = None,
+) -> StartupStage:
+    """Typed startup readiness state machine: awaiting -> warming -> ready.
+
+    Announcement-before-listener: without a verified announcement the stage
+    is ``'awaiting_announcement'`` and no probe result may advance it. The
+    only failures are the owned service exiting, the startup deadline
+    passing, and (inside :func:`classify_readiness`) failed readiness, a
+    foreign answer, or an unsupported backend.
+    """
+    if deadline_passed:
+        raise AceMusicError('ace_music_start_timeout', 502)
+    if service_exited:
+        raise AceMusicError('ace_music_start_failed', 502)
+    if announced is None:
+        return 'awaiting_announcement'
+    if classification == 'ready':
+        return 'ready'
+    return 'warming'
 
 
 def write_lyrics_file(scratch: AceMusicJobScratch, lyrics: str) -> None:

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import shutil
 import tempfile
@@ -12,6 +13,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from app import audiobooks, reading_media, voice_profiles, retained_audio, video_projects
+from app.loop_isolation import scoped_admission_lock
 from app.reading_media_contracts import ReadAlongRequest, ReadingCue, RetainedAudioSource, RetainedAudioVideoRequest
 from app.audiobook_workflows_test import _WorkflowFixture
 from app.audiobook_contracts import AudiobookChapterInput, CreateAudiobookRequest, PronunciationEntry
@@ -23,6 +25,11 @@ class ReadingMediaTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
+        # Event-loop isolation: this test's loops get a fresh admission lock
+        # instance; the production lock object is restored afterwards.
+        self._lock_stack = contextlib.ExitStack()
+        self.addCleanup(self._lock_stack.close)
+        self._lock_stack.enter_context(scoped_admission_lock())
         self.root = Path(self.temporary.name)
         self.root.mkdir(exist_ok=True)
         self.audio = self.root / 'accepted.wav'

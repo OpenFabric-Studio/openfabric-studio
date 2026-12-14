@@ -571,3 +571,439 @@ equivalent verified instead); individual authoritative model-file hashes
 require maintainer-authorized verified acquisition per manifest policy.
 
 Next task: T12 (maintainer-authorized hardware qualification gate).
+
+### Final corrective pass v4.0 — F01: fresh installation repair (PASS)
+Task: F01 repair fresh installation
+Status: PASS
+Files changed: backend/app/module_ace_music.py, backend/app/module_ace_music_test.py
+Defect corrected: is_managed() verifies the configured path, not an existing
+installation; a fresh managed directory reported True, so setup() took the
+"existing checkout" branch and returned a manual outcome — the pinned source
+was never cloned and fresh installs were impossible.
+Implementation: setup() now gates on is_managed() (external/symlinked targets
+are preserved unchanged), clones the pinned source via _clone() into a missing
+managed target, records ownership immediately after cloning so interrupted
+installs resume safely, requires existing targets to be owned checkouts
+(_owned), then verifies the source pin, unexpected modifications, applies both
+mandatory patches and re-verifies them before any build. No git reset --hard.
+Regression test added: FreshInstallTest (7 tests) using a real local fixture
+git repository with insteadOf URL rewriting — fresh clone + ownership record +
+both patches applied, existing valid install preserved, interrupted install
+resumes without re-cloning/re-applying, external checkout unchanged,
+symlinked path rejected, wrong source commit and unexpected modifications
+block the build. is_managed is never mocked in the fresh-install test.
+Commands executed: python -m unittest app.module_ace_music_test (30 tests);
+mypy --strict ×3 platforms on module_ace_music.py.
+Actual results: 30 tests OK (exit 0); mypy clean on darwin/linux/win32.
+Remaining blockers: none for F01.
+Next task: F02 compiled no-autostart verification repair.
+
+### Final corrective pass v4.0 — F02: compiled no-autostart verification repair (PASS)
+Task: F02 repair compiled no-autostart verification
+Status: PASS
+Files changed: backend/app/module_ace_music.py, backend/app/module_ace_music_test.py
+Defect corrected: the probe used an invalid bare host:port ACEMUSIC_HOST, a
+1-second request duration, raw os.environ without clearing inherited service
+addresses or enabling offline mode, and accepted any nonzero exit as proof —
+a malformed argument, missing lyrics file or unrelated CLI error would count
+as successful safety verification.
+Implementation: verify_no_autostart now builds a valid http://127.0.0.1 URL,
+omits duration, writes the mandatory empty UTF-8 lyrics file through the
+existing runtime helper, builds the environment through the existing isolated
+service-env builder plus the verified command-env host pin (clears inherited
+ACEMUSIC_*/proxies/Python overrides, offline flags, no-autostart guard,
+isolated XDG dirs), captures bounded stdout+stderr diagnostics, requires the
+exact guard failure signature, checks for output file, service announcement,
+unexpected listener and unexpected download artifacts, bounds the probe via
+a patchable timeout constant, and cleans the probe workspace in finally;
+owned probe processes are terminated by the existing owned-process helper.
+Regression test added: NoAutostartVerificationTest (8 tests) executing the
+real verification function against fake executables: patched fake passes;
+unpatched success, missing-lyrics error, unrelated CLI error, unexpected
+listener (surviving detached listener), unexpected download and probe
+timeout (process termination proven) all fail verification correctly.
+Commands executed: python -m unittest app.module_ace_music_test (38 tests);
+mypy --strict ×3 platforms.
+Actual results: 38 tests OK (exit 0); mypy clean on darwin/linux/win32.
+Remaining blockers: none for F02; the real compiled-binary proof still
+requires T12 hardware qualification.
+Next task: F03 authoritative runtime readiness.
+
+### Final corrective pass v4.0 — F03: authoritative typed runtime readiness (PASS)
+Task: F03 authoritative typed runtime readiness
+Status: PASS
+Files changed: backend/app/module_ace_music.py, backend/app/ace_music_runtime.py,
+backend/app/ace_music_jobs.py, backend/app/music_queue_plan.py,
+backend/app/module_catalog.py + six test files
+Defect corrected: admission relied on an untyped (supported, installed, detail)
+tuple that only checked the verification receipt; a replaced binary, removed
+install receipt, altered patches or changed model files could pass submission
+and launch anyway, and status/inventory/queue preview used different partial
+checks with no shared truth.
+Implementation: new typed AceMusicReadiness model and evaluate_readiness()
+evaluator in module_ace_music covering platform, pinned source, mandatory
+patches, install receipt identity, environment fingerprint, native binary
+identity (strict rehash for admission/execution, bounded identity for status)
+and pinned model weights, with stable error codes and human details. submit()
+and the pre-launch recheck inside _run_job both call the strict evaluator and
+refuse with the stable code; engine_status, module inventory and queue
+preview delegate to the same evaluator in bounded mode.
+Regression test added: ReadinessTest (9 unit tests over a fully verified
+real-git fixture with sparse model files) covering ready, missing weights,
+missing receipt, replaced binary (strict blocks, bounded passes), wrong model
+revision, tampered file, wrong source commit, removed patch and unsupported
+platform; ReadinessAdmissionTest (5 tests) proving submit rejects and _run_job
+launches no subprocess (spawn mocked) when evidence is missing or changed
+between submission and execution; admission/lifecycle/publication/integration
+harnesses now build the verified fixture and the two platform/not-installed
+boundary tests drive the real evaluator.
+Commands executed: unittest app.module_ace_music_test, app.ace_music_jobs_test,
+app.ace_music_runtime_test, app.music_queue_plan_test, app.module_catalog_test,
+app.ace_music_admission_test, app.ace_music_lifecycle_test,
+app.ace_music_publication_test, app.ace_music_integration_test; mypy --strict ×3
+platforms on all five changed modules.
+Actual results: every suite OK (integration 13 OK; readiness 14 OK); mypy clean.
+Remaining blockers: none for F03.
+Next task: F04 GPU admission race.
+
+### Final corrective pass v4.0 — F04: GPU admission race closed (PASS)
+Task: F04 Close GPU admission race
+Status: PASS
+Files changed: backend/app/gpu_lease.py, backend/app/gpu_lease_test.py
+Defect corrected: require_accelerator_available() ran only before acquiring
+the outer lock and admission lock; an ACE Music quarantine raised in between
+(that window) was missed and the lease was granted anyway.
+Implementation: the protected section (inside both locks) now rechecks
+accelerator admission after require_access(), so a quarantine or access block
+raised after the pre-check blocks the lease before any owner is registered.
+ACE Music's own lease stays exempt (its machinery is what the quarantine
+tracks).
+Regression test added: QuarantineRaceTest — event-driven interleaving with no
+sleeps: the test holds the outer lock, waits until the pre-check has passed,
+raises a durable quarantine (real DB row), releases the lock, and asserts the
+lease is rejected with no owner registered; the ACE Music exemption and the
+unblocked-lease control also covered. Verified the test fails on the pre-fix
+code and passes with the fix.
+Commands executed: unittest app.gpu_lease_test, app.ace_music_integration_test,
+app.resource_admission_test; mypy --strict ×3 platforms on gpu_lease.py.
+Actual results: all suites OK; mypy clean.
+Remaining blockers: none for F04.
+Next task: F05 process cleanup + recovery completion.
+
+### Final corrective pass v4.0 — F05: process cleanup + recovery completion (PASS)
+Task: F05 Process cleanup + recovery completion
+Status: PASS
+Files changed: backend/app/ace_music_jobs.py, backend/app/ace_music_jobs_test.py,
+backend/app/ace_music_lifecycle_test.py
+Defect corrected: _reap_owned() returned None, so callers could not tell a
+proven cleanup from a quarantined failure and unconditionally released the
+client ownership identity after a failed reap; unproven executor ownership
+escaped quarantine whenever the receipt file happened to be absent; and the
+pinned `service stop` command was sent on confinement trust ("whichever
+service answers that port is ours") without verifying the port listener.
+Implementation: _reap_owned() now returns the typed result
+'exited'|'reaped'|'quarantined'; the client identity is released only when
+the result is not 'quarantined'; _cleanup_unproven() quarantines on any
+unproven executor ownership whether or not a receipt file survives;
+new _verify_stop_port_owner() requires the sole TCP listener on the announced
+port to be the owned service child of the owned supervisor (bounded lsof
+query, fails closed to the verified kill fallback) before the stop command is
+sent; _stop_service_verified() takes the announced port and gates on the
+verification.
+Regression test added: ProcessCleanupTest (4 tests, real subprocesses):
+injected killpg failure proves the typed 'quarantined' result keeps the
+identity and quarantines durably; unproven executor identity with no receipt
+file quarantines; port verification accepts only the owned listener and
+rejects a foreign one; the stop command spy proves a foreign port listener
+never receives it and the fallback verified kill runs. The lifecycle reap
+test now asserts the typed result. Supervisor teardown kills the process
+group so an orphaned listener cannot stall pipe waits.
+Commands executed: unittest app.ace_music_jobs_test, app.ace_music_lifecycle_test,
+app.ace_music_integration_test, app.ace_music_publication_test,
+app.ace_music_admission_test; mypy --strict ×3 platforms on ace_music_jobs.py.
+Actual results: all suites OK on a repeated run; mypy clean.
+Remaining blockers: none for F05.
+Next task: F06 startup readiness state machine.
+
+### Final corrective pass v4.0 — F06: startup readiness state machine (PASS)
+Task: F06 Startup readiness state machine
+Status: PASS
+Files changed: backend/app/ace_music_runtime.py, backend/app/ace_music_jobs.py,
+backend/app/ace_music_runtime_test.py, backend/app/ace_music_lifecycle_test.py
+Defect corrected: a ps probe reporting running:false hard-failed startup with
+ace_music_start_failed even though the owned supervisor was still alive; the
+announcement-before-listener ordering and the stage transitions lived only as
+inline loop logic with no typed, directly testable state machine.
+Implementation: new typed startup_stage() state machine
+(awaiting_announcement -> warming -> ready) in ace_music_runtime.py; the only
+failures are deadline (ace_music_start_timeout), service exit
+(ace_music_start_failed), and - inside classify_readiness - failed readiness,
+a foreign answer, or an unsupported backend. classify_readiness now treats a
+matching-host running:false answer as the transient pre-listener state
+(warming) and keeps rejecting a mismatched host as worker_unverified.
+_wait_for_ready() drives the loop through startup_stage(); a ready
+classification cannot advance the stage before a verified announcement.
+Regression tests: StartupStageTest (5 tests) covers awaiting, the
+announcement gate on probe results, warming->ready, exit, and deadline;
+classify_readiness running:false now asserts warming plus a foreign-host
+variant; the lifecycle not_running fake now expects ace_music_start_timeout
+under a shortened deadline, proving the deadline-bounded warming path.
+Commands executed: unittest app.ace_music_runtime_test,
+app.ace_music_lifecycle_test, app.ace_music_integration_test;
+mypy --strict ×3 platforms on ace_music_runtime.py + ace_music_jobs.py.
+Actual results: all suites OK; mypy clean on all three platforms.
+Remaining blockers: none for F06.
+Next task: F07 installer/model-integrity verification completion.
+
+### Final corrective pass v4.0 — F07: installer/model-integrity verification completion (PASS)
+Task: F07 Installer/model-integrity verification completion
+Status: PASS
+Files changed: backend/app/module_ace_music.py, backend/app/ace_music_jobs.py,
+backend/app/module_catalog.py, backend/app/api/routes_ace_music.py,
+backend/app/module_ace_music_test.py
+Defects corrected: (1) the cheap size/mtime identity accepted symlinked
+weight files, so a link whose target matched the receipt identity could make
+bounded status report ready without any content verification; (2) the
+download path trusted a symlinked destination with matching size and receipt
+identity instead of quarantining it; (3) quarantining overwrote any existing
+.quarantine file, destroying earlier evidence; (4) the strict readiness pass
+(which rehashes up to ~10.8 GB on a receipt mismatch) ran synchronously on
+the event loop from the ACE Music engine status route, the job submission
+and pre-launch rechecks, the module plan estimate, and the final download
+verification.
+Implementation: model_files() rejects symlinks and escapes before building
+the cheap identity; the download skip path requires a non-symlink regular
+file; new _quarantine_path() never overwrites an existing quarantine (falls
+back to .quarantine.1, .quarantine.2, ...); the strict evaluator calls in
+submit/_run_job, the engine status route, _download_bytes in plan, and the
+final _download_models verification now run through asyncio.to_thread.
+Resumable, checksum-verified, atomically published downloads were already
+implemented in the shared downloader and needed no change.
+Regression tests (small fixtures only): ModelIntegrityF07Test (4 tests) —
+symlinked weights excluded from the fast identity and fail closed through
+the strict rehash; a linked destination with matching identity is quarantined
+(link moved, target preserved) and replaced by the verified download; an
+existing .quarantine survives with the new evidence at .quarantine.1; the
+final strict rehash observes a non-event-loop thread.
+Commands executed: unittest app.module_ace_music_test (51), app.ace_music_jobs_test,
+app.ace_music_admission_test, app.ace_music_integration_test, app.module_catalog_test,
+app.music_queue_plan_test; mypy --strict ×3 platforms on the four changed modules.
+Actual results: all suites OK; mypy clean on darwin/linux/win32.
+Remaining blockers: none for F07.
+Next task: F08 integration + documentation review (including ci.yml restore).
+
+### Final corrective pass v4.0 — F08: integration + documentation review (PASS, one flagged item)
+Task: F08 Integration and documentation review
+Status: PASS (with one flagged maintainer decision)
+Files changed: docs/ace-music-implementation-status.md (this record only)
+Review performed:
+- Full uncommitted v4.0 diff inspected: 16 files, all inside the ACE Music
+  domain plus the F04 gpu_lease recheck and the F07 off-loop evaluator calls.
+  No unrelated features, no debug leftovers, no stray untracked artifacts.
+- No shared Pydantic contract models changed; contracts --check exits 0.
+- Strict typing kept local: mypy --strict ×3 platforms run after every task
+  against the changed modules (see each task record above).
+Flagged item (no action taken, per the v4.0 rule against GitHub Actions
+edits): the T07 mypy scope addition (app/module_ace_music.py and
+app/music_training_sources.py added to the large ci.yml mypy invocation,
++1/-1) is committed inside c8c3b84 and already present on origin/main.
+Reverting it would require a new commit, which v4.0 does not authorize;
+the working tree itself has no uncommitted ci.yml change. The maintainer
+decides whether to keep the committed scope addition or land a revert.
+Remaining blockers: none for F08.
+Next task: F09 final software verification.
+
+### Final corrective pass v4.0 — F09 regression fix: admission-lock suspension (PASS)
+Task: F09 full-suite verification found one v4.0-introduced regression
+Status: PASS (fixed and re-verified)
+Files changed: backend/app/ace_music_jobs.py (submit readiness call), this record
+Defect found: the full backend suite failed
+reading_media_test.test_two_resumes_queued_behind_admission_start_only_one_worker
+(0 != 1) on both full runs, while the HEAD worktree baseline passed (3544 OK).
+Root cause (traced, not guessed): the F07 edit wrapped submit's strict
+readiness evaluation in asyncio.to_thread *inside* `async with admission_lock`.
+That real suspension let ace_music_admission_test's competing-submits case
+create a genuine lock waiter, which binds the module-global admission lock to
+that test's event loop (_LoopBoundMixin). Every later test loop that then
+blocked on the lock (reading_media's resume behind the test's own hold)
+raised "bound to a different event loop [locked]". HEAD had no such
+suspension, so no waiter and no binding.
+Fix: submit's strict readiness evaluation is synchronous again (rare strict
+rehash under the lock is acceptable; the hot status/preview paths — engine
+route, catalog inventory/plan — keep their off-loop evaluations and never
+take the admission lock). _run_job's to_thread recheck was verified to run
+outside the admission lock (gpu_lease releases it before yield) and stays.
+Verification: repro pair (admission+reading) 41 OK; mypy --strict ×3 platforms
+clean; focused ACE suite incl. reading_media_test 380 OK; full backend suite
+re-run recorded below.
+Remaining blockers: none known.
+
+### Final corrective pass v4.0 — F09: final software verification (PASS)
+Focused ACE suite (incl. reading_media_test): 380 tests OK, exit 0.
+Full backend suite: 3590 tests OK (11 skipped), exit 0 — matches the
+post-fix expectation after the admission-lock regression fix above; the
+HEAD worktree baseline (c8c3b84) passed 3544 OK for comparison.
+Frontend: npm test 2164 tests / 215 files passed, exit 0; npm run build
+exit 0 (strict TypeScript).
+Desktop: npm test 88 tests — 87 passed, 1 skipped, 0 failed, exit 0.
+Contracts: generate_contracts.py --check exit 0.
+Strict mypy platform loop replayed exactly from ci.yml: 63/63 invocations
+passed (darwin, linux, win32).
+Working tree: 16 files changed (v4.0 corrective work), uncommitted by
+design — v4.0 authorizes no commit or push. No GitHub Actions edits were
+made; the T07 mypy-scope hunk inside the already-pushed c8c3b84 remains a
+flagged maintainer decision (see F08).
+Outstanding non-software items unchanged: native ACE Music binary/model
+digests and GPU inference are unverified here (no downloads, no inference,
+no hardware qualification — T12 not run); licensing review outstanding.
+
+## Pre-hardware review v4.1 (2026-12-14)
+
+Scope: narrowly scoped pre-hardware corrections only — no F01–F09 repeat, no
+redesign of the ACE Music integration. Branch: `main`, base HEAD `c8c3b84`
+(= origin/main before this pass). All work below is in this record's
+uncommitted tree, committed and pushed together with the v4.0 corrective
+work per the explicit authorization for v4.1.
+
+### v4.1 Task 1 — asynchronous readiness admission (PASS)
+
+Files: backend/app/module_ace_music.py (new `evaluate_readiness_identity`,
+`_git_head_commit`, `_patch_identity_ok`), backend/app/ace_music_jobs.py
+(`submit` restructured).
+
+Readiness is now split into two categories so the shared admission lock is
+never held across expensive work:
+
+- **Expensive verification** — SHA-256 binary rehash, full model integrity
+  rehash when identity drifts, blocking source `git` checks, patch
+  application checks: runs off the event loop (`asyncio.to_thread`) and
+  outside the admission lock, reusing the existing owned-thread helpers.
+- **Fast admission checks** — receipt identity, bounded file metadata,
+  install state, setup/queue reservations, GPU/queue ownership, license
+  terms, durable quarantine, shutdown state: run inside the lock immediately
+  before registration.
+
+`submit` sequence: (0) fail-fast shutdown/quarantine pre-checks (preserve
+v4.0 error priority; authoritative rechecks remain in the lock);
+(1) strict verification off-loop, outside the lock; (2) acquire
+`admission_lock`; (3) bounded runtime-identity recheck via
+`evaluate_readiness_identity`; (4) reject when evidence changed — managed
+verification (setup) required, no bypass; (5) shared resource restrictions;
+(6) persist and register with no suspension between the final decision and
+registration; (7) release lock; (8) `_run_job` revalidates with the strict
+evaluation immediately before engine launch (unchanged; already off-lock —
+`gpu_lease` releases the admission lock before its yield — and off-loop).
+
+`evaluate_readiness_identity` is bounded by construction: no subprocesses
+(bounded `.git/HEAD` read; detached HEADs store the raw sha, symbolic refs
+resolve through tiny loose ref files; packed refs/symlinks fail closed), no
+large hashing (patch files are digest-pinned and size-capped; models use the
+receipt size/mtime identity; the binary is existence+size only, with content
+identity enforced by the strict pre-launch recheck). Error priority mirrors
+the strict evaluator (platform → source → patches → receipt → binary →
+environment → models). Status/preview paths keep the non-strict fast
+identity path — no repeated full-model hashing during polling. No second
+GPU lock introduced.
+
+### v4.1 Task 2 — test event-loop isolation (PASS)
+
+File: backend/app/loop_isolation.py (new) + scoped setUp in seven test
+classes.
+
+Root cause (traced in the v4.0 F09 regression, fixed structurally here):
+Python 3.12 `asyncio.Lock` unlocked acquire takes a fast path with no loop
+check; a blocked acquire binds the lock's loop (`_LoopBoundMixin._get_loop`),
+so any later event loop that blocks on the same object raises "bound to a
+different event loop". Test infrastructure now scopes the module-global
+admission lock per test: `scoped_admission_lock()` installs a fresh real
+`asyncio.Lock` and restores the original object afterwards. The production
+lock object, its semantics, and every consumer's call-time resolution are
+untouched — nothing is stubbed or weakened. Scoped classes: AdmissionTest,
+ReadinessAdmissionTest, LifecycleTest, IntegrationHarness, PublicationTest,
+QuarantineRaceTest, ReadingMediaTests. The integration harness already
+drains owned `_tasks` before loop close; new tests drain their own waiters.
+No `_loop` private-internal hacks; no live production lock replaced; no
+concurrency test removed.
+
+New regression coverage (backend/app/ace_music_admission_test.py,
+AsyncAdmissionIsolationTest — controlled events and deterministic yields,
+never arbitrary sleeps):
+
+- `test_expensive_verification_does_not_block_event_loop` — a loop spinner
+  must advance while the verifier thread blocks (threading.Event barrier).
+- `test_identity_change_during_verification_prevents_generation` — stale
+  "permitted" result plus receipt corruption during the wait yields
+  `ace_music_engine_not_installed` and no queued row.
+- `test_quarantine_during_verification_prevents_generation` — quarantine
+  appearing during the wait yields `ace_music_worker_unverified` and no
+  queued row.
+- `test_sequential_event_loops_do_not_poison_admission_lock` — two
+  sequential loops, a real waiter on each, fresh scope per loop, original
+  lock restoration asserted after each scope.
+
+Existing concurrency tests kept: competing submits (one admitted, one 409)
+and the reading-media two-resume regression. Affected modules run
+sequentially without cross-loop lock errors: 192 tests OK (admission, jobs,
+module_ace_music, lifecycle, integration, publication, gpu_lease,
+reading_media), exit 0.
+
+### v4.1 Task 3 — verification evidence boundaries (PASS)
+
+`app.ace_music_integration_test` run standalone: 13 tests OK, exit 0.
+Precise distinction between evidence layers:
+
+- **Unit-mocked process boundaries** (ace_music_jobs_test Readiness/
+  RecoverWorker spies, admission rejection tests): `spawn_owned` and process
+  helpers replaced with mocks/event spies; no process ever starts. These
+  prove admission/rejection logic and "no subprocess on failed
+  verification" — they are not process-behavior evidence.
+- **Real fake-engine subprocesses** (integration, lifecycle, publication
+  tests, ProcessCleanup/ProcessHelper): a real executable — a shebang script
+  wrapping `ace_music_fake_engine.py`, chmod 755 — is spawned via
+  `spawn_owned`. The fake mimics the pinned CLI's observable behavior (port-0
+  announcement, nested executor process group, ownership receipt, service
+  stop, WAV + result JSON, configurable failure modes). The full job
+  machinery (admission, GPU lease, launch stages, cancellation, cleanup,
+  publication) runs for real against it.
+- **Actual compiled ACE executable**: never built or executed in this
+  environment; no cargo-build evidence exists. Binary identity checks only
+  compare fixture digests.
+- **Actual MLX inference**: never executed. Model files are sparse
+  size-correct fixtures; no weights downloaded, no GPU inference, no
+  hardware qualification (T12 not run).
+
+### v4.1 Task 4 — final verification
+
+Focused affected modules (sequential): 192 tests OK, exit 0 (82.5s).
+Integration standalone: 13 OK, exit 0 (15.6s).
+Full backend suite: 3594 tests OK (11 skipped), exit 0 (760.8s) — v4.0's
+3590 plus the four new regression tests.
+Strict mypy: `ace_music_jobs.py` + `loop_isolation.py` clean on darwin/
+linux/win32; ci.yml mypy loop replay: 63/63 invocations passed (darwin,
+linux, win32). A first loop run under concurrent suite load hit transient
+mypy internal errors from shared-cache contention; the clean replay passed
+fully.
+`git diff --check`: clean.
+Frontend/desktop/contracts untouched by v4.1 (no changed files or shared
+contracts) — not re-run.
+
+### v4.1 handover — files, blockers, sync
+
+Modified (17, tracked): backend/app/ace_music_admission_test.py,
+backend/app/ace_music_integration_test.py, backend/app/ace_music_jobs.py,
+backend/app/ace_music_jobs_test.py, backend/app/ace_music_lifecycle_test.py,
+backend/app/ace_music_publication_test.py, backend/app/ace_music_runtime.py,
+backend/app/ace_music_runtime_test.py, backend/app/api/routes_ace_music.py,
+backend/app/gpu_lease.py, backend/app/gpu_lease_test.py,
+backend/app/module_ace_music.py, backend/app/module_ace_music_test.py,
+backend/app/module_catalog.py, backend/app/music_queue_plan.py,
+backend/app/reading_media_test.py, docs/ace-music-implementation-status.md.
+Untracked (new): backend/app/loop_isolation.py.
+The tree contains the v4.0 corrective work (F01–F09, uncommitted by the
+v4.0 design) plus the v4.1 corrections above; one commit covers both.
+
+Outstanding blockers (unchanged, non-software): native ACE Music binary and
+model weights are unverified here — no compiled-binary build, no downloads,
+no GPU qualification (T12 not run); licensing review outstanding. GitHub
+commit SHA and remote-sync confirmation are recorded in the delivery report
+for this pass.

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Coroutine
+import asyncio
 import logging
 import sqlite3
 
@@ -56,13 +57,16 @@ router = APIRouter(prefix='/api/ace-music', tags=['ace-music'], route_class=AceM
 
 @router.get('/engine', response_model=AceMusicEngineStatus)
 async def engine() -> AceMusicEngineStatus:
-    supported, installed, detail = ace_music_runtime.engine_status()
+    # Status polling must never block the event loop on a large rehash:
+    # a receipt mismatch forces a full weights verification, so run the
+    # synchronous readiness evaluations in a worker thread.
+    supported, installed, detail = await asyncio.to_thread(ace_music_runtime.engine_status)
     busy = ace_music_jobs.work_busy()
     return AceMusicEngineStatus(
         id='ace_music',
         supported=supported,
         installed=installed,
-        weights_ready=installed and _weights_ready(),
+        weights_ready=installed and await asyncio.to_thread(_weights_ready),
         runtime='MLX 4-bit',
         detail=detail,
         busy=busy,

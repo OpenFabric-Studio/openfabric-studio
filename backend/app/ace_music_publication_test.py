@@ -9,6 +9,7 @@ regenerating music, overwriting files, or publishing partial audio.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import sys
 import tempfile
@@ -28,6 +29,7 @@ from app.ace_music_contracts import AceMusicError, AceMusicRequest
 from app.ace_music_fake_engine import main as _fake_main  # noqa: F401 (module import guard)
 from app.ace_music_jobs import _artifact, _load_publication, get, recover, recover_job, submit
 from app.ace_music_runtime import AceMusicRuntimePaths
+from app.loop_isolation import scoped_admission_lock
 
 _FAKE_SOURCE = Path(__file__).resolve().parent / 'ace_music_fake_engine.py'
 
@@ -53,11 +55,20 @@ class PublicationTest(unittest.TestCase):
         db.get_db().commit()
         jobs_module._unverified.clear()
         jobs_module._closing = False
+        # Event-loop isolation: this test's loops get a fresh admission lock
+        # instance; the production lock object is restored afterwards.
+        self._lock_stack = contextlib.ExitStack()
+        self.addCleanup(self._lock_stack.close)
+        self._lock_stack.enter_context(scoped_admission_lock())
         self._tmp = tempfile.TemporaryDirectory()
         root = Path(self._tmp.name)
         self.root = root
         self.state_dir = root / 'state'
         self.state_dir.mkdir()
+        from app.module_ace_music_test import build_ready_engine
+        import app.config as config_module
+        import app.module_ace_music as ace_music_module
+        self.fixture = build_ready_engine(root / 'ready')
         self.binary = root / 'acemusic'
         self.binary.write_text(f'#!{sys.executable}\n{_FAKE_SOURCE.read_text()}')
         self.binary.chmod(0o755)
@@ -72,7 +83,14 @@ class PublicationTest(unittest.TestCase):
             patch.object(runtime_module, 'engine_status', return_value=(True, True, None)),
             # Terms admission has dedicated tests; these focus on publication.
             patch('app.music_terms.require', return_value=None),
-            patch.dict(os.environ, {'FAKE_STATE_DIR': str(self.state_dir)}),
+            # F03: execution rechecks authoritative typed readiness against
+            # real filesystem evidence before launching any process.
+            patch.object(config_module, 'ACE_MUSIC_DIR', self.fixture.engine),
+            patch.dict(os.environ, {
+                'FAKE_STATE_DIR': str(self.state_dir),
+                'OPENFABRIC_MODULE_ROOT': str(self.fixture.engine.parent.parent),
+            }),
+            patch.object(ace_music_module, 'SOURCE_COMMIT', self.fixture.commit),
         ):
             patcher.start()
             self.addCleanup(patcher.stop)

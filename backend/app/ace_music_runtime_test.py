@@ -552,6 +552,7 @@ from app.ace_music_runtime import (  # noqa: E402
     classify_readiness,
     parse_service_announcement,
     read_service_announcement,
+    startup_stage,
     validated_runtime_settings,
 )
 
@@ -652,11 +653,20 @@ class ClassifyReadinessTest(unittest.TestCase):
         with self.assertRaises(AceMusicError):
             classify_readiness(self._status(readiness='failed'), self._announced())
 
-    def test_not_running_fails(self) -> None:
+    def test_not_running_is_transient_warming(self) -> None:
+        # F06: the pre-listener form reports running:false; the owned
+        # supervisor's liveness and the startup deadline bound the wait,
+        # so this probe classifies as warming, never as a failure.
         status = AceMusicUpstreamStatus.model_validate(
             {'running': False, 'host': 'http://127.0.0.1:9'})
-        with self.assertRaises(AceMusicError):
+        self.assertEqual(classify_readiness(status, self._announced()), 'warming')
+
+    def test_not_running_with_foreign_host_is_not_ours(self) -> None:
+        status = AceMusicUpstreamStatus.model_validate(
+            {'running': False, 'host': 'http://127.0.0.1:77'})
+        with self.assertRaises(AceMusicError) as ctx:
             classify_readiness(status, self._announced())
+        self.assertEqual(ctx.exception.code, 'ace_music_worker_unverified')
 
     def test_host_mismatch_is_not_ours(self) -> None:
         with self.assertRaises(AceMusicError) as ctx:
@@ -702,6 +712,54 @@ class BuildCommandEnvTest(unittest.TestCase):
             env = build_service_env(paths, scratch, 'ab' + '0' * 30, root / 'r.json')
             self.assertNotIn('ACEMUSIC_HOST', env)
             scratch.cleanup()
+
+
+class StartupStageTest(unittest.TestCase):
+    """F06 typed startup state machine: awaiting -> warming -> ready."""
+
+    def _announced(self) -> AceMusicServiceAnnouncement:
+        return AceMusicServiceAnnouncement(url='http://127.0.0.1:9', port=9, pid=3)
+
+    def test_awaiting_without_announcement(self) -> None:
+        self.assertEqual(
+            startup_stage(service_exited=False, deadline_passed=False, announced=None),
+            'awaiting_announcement')
+
+    def test_announcement_gates_probe_results(self) -> None:
+        # Announcement-before-listener: a ready classification cannot
+        # advance the stage while no announcement is verified.
+        self.assertEqual(
+            startup_stage(service_exited=False, deadline_passed=False,
+                          announced=None, classification='ready'),
+            'awaiting_announcement')
+
+    def test_warming_then_ready(self) -> None:
+        self.assertEqual(
+            startup_stage(service_exited=False, deadline_passed=False,
+                          announced=self._announced()),
+            'warming')
+        self.assertEqual(
+            startup_stage(service_exited=False, deadline_passed=False,
+                          announced=self._announced(), classification='warming'),
+            'warming')
+        self.assertEqual(
+            startup_stage(service_exited=False, deadline_passed=False,
+                          announced=self._announced(), classification='ready'),
+            'ready')
+
+    def test_exited_fails(self) -> None:
+        from app.ace_music_contracts import AceMusicError
+        with self.assertRaises(AceMusicError) as ctx:
+            startup_stage(service_exited=True, deadline_passed=False,
+                          announced=self._announced())
+        self.assertEqual(ctx.exception.code, 'ace_music_start_failed')
+
+    def test_deadline_fails(self) -> None:
+        from app.ace_music_contracts import AceMusicError
+        with self.assertRaises(AceMusicError) as ctx:
+            startup_stage(service_exited=False, deadline_passed=True,
+                          announced=self._announced(), classification='ready')
+        self.assertEqual(ctx.exception.code, 'ace_music_start_timeout')
 
 
 if __name__ == '__main__':

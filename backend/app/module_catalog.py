@@ -327,7 +327,7 @@ async def inventory(environment: ModuleEnvironment | None = None) -> ModuleInven
                     state = 'partial'
             if identifier == 'ace_music':
                 from . import module_ace_music
-                weights = module_ace_music.weights_ready(env)
+                weights = module_ace_music.evaluate_readiness(env, strict=False).generation_permitted
                 evidence.append(_evidence('local_model_files', 'Pinned ACE Music model files match the reviewed manifest identity.' if weights else 'ACE Music model files are missing or unverified. Setup with model downloads acquires the reviewed pinned files.', weights))
                 if state == 'installed' and not weights:
                     state = 'partial'
@@ -508,7 +508,9 @@ async def plan(request: ModulePlanRequest, environment: ModuleEnvironment | None
             operation = 'verify'
         else:
             operation = 'install' if module.automation == 'automatic' else 'manual'
-        size = _download_bytes(identifier, env, request.download_models) if operation == 'install' or operation == 'verify' and (identifier in AUTOMATIC_MUSIC_MODELS or identifier == 'music_beats' or identifier == 'ace_music' or identifier == 'yue2' and request.download_models) else 0
+        # _download_bytes can force a full weights rehash on a receipt
+        # mismatch; plan is async, so run the synchronous estimate off-loop.
+        size = await asyncio.to_thread(_download_bytes, identifier, env, request.download_models) if operation == 'install' or operation == 'verify' and (identifier in AUTOMATIC_MUSIC_MODELS or identifier == 'music_beats' or identifier == 'ace_music' or identifier == 'yue2' and request.download_models) else 0
         detail = 'Already installed. Reuse existing components without running their installer.' if operation == 'reuse' else 'Reinstall isolated Python dependencies. Existing source, model files and user data are preserved.' if identifier in request.reinstall else DEFINITIONS[identifier].guidance
         steps.append(ModulePlanStep(module_id=identifier, name=module.name, operation=operation,
             estimated_download_bytes=size, detail=detail, actions=[] if operation == 'reuse' else module.actions, licenses=module.licenses))

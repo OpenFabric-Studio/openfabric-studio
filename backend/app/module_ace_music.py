@@ -8,6 +8,7 @@ receipt bookkeeping reuse :mod:`module_install` and :class:`InstallContext`.
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import os
 import re
@@ -19,13 +20,14 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from .module_catalog import ModuleEnvironment, is_managed, platform_key
+from .module_catalog import ModuleEnvironment, is_managed, platform_key, supported
 from .module_contracts import ModuleId
-from .module_evidence import environment_fingerprint
+from .module_evidence import environment_fingerprint, environment_verified
 from .module_install import (
     DownloadArtifact,
     SourcePin,
     _clone,
+    _owned,
     _record_owned,
     _sha256,
     download_artifact,
@@ -240,12 +242,20 @@ def source_modifications(engine_root: Path) -> list[str]:
 
 
 def model_files(models_dir: Path) -> dict[str, AceMusicVerifiedModel]:
-    """Current size/mtime identity of manifest files (cheap, no hashing)."""
+    """Current size/mtime identity of manifest files (cheap, no hashing).
+
+    Symlinks and escapes never enter the cheap identity: a linked file's
+    size/mtime says nothing about its content, so anything suspicious falls
+    through to the strict rehash, which rejects it explicitly.
+    """
     manifest = load_model_manifest()
     identity: dict[str, AceMusicVerifiedModel] = {}
+    root = models_dir.resolve()
     for entry in manifest.files:
         path = models_dir / entry.path
         try:
+            if path.is_symlink() or not path.resolve().is_relative_to(root):
+                continue
             stat = path.stat()
         except OSError:
             continue
@@ -329,12 +339,209 @@ def weights_ready(environment: ModuleEnvironment) -> bool:
     return not verify_weights_strict(models_dir)
 
 
+READINESS_ERROR_PLATFORM = 'ace_music_runtime_unsupported'
+READINESS_ERROR_SOURCE = 'ace_music_source_unverified'
+READINESS_ERROR_PATCHES = 'ace_music_patches_unverified'
+READINESS_ERROR_RECEIPT = 'ace_music_engine_not_installed'
+READINESS_ERROR_BINARY = 'ace_music_binary_unverified'
+READINESS_ERROR_ENVIRONMENT = 'ace_music_environment_unverified'
+READINESS_ERROR_MODELS = 'ace_music_models_unverified'
+
+READINESS_DETAILS: dict[str, str] = {
+    READINESS_ERROR_SOURCE:
+        'The ACE Music source does not match the pinned commit. Re-run setup in Settings → Setup & modules.',
+    READINESS_ERROR_PATCHES:
+        'Mandatory ACE Music patches are missing or altered. Re-run setup.',
+    READINESS_ERROR_RECEIPT:
+        'Install and verify the engine in Settings → Setup & modules.',
+    READINESS_ERROR_BINARY:
+        'Native CLI not built or does not match the verified installation. Run setup to compile the Rust binary.',
+    READINESS_ERROR_ENVIRONMENT:
+        'The isolated ACE Music environment no longer matches its verification receipt. Re-run setup.',
+    READINESS_ERROR_MODELS:
+        'Engine installed. Model weights are missing or unverified; run setup with downloads.',
+}
+
+
+class AceMusicReadiness(BaseModel):
+    """Typed generation-readiness evidence shared by every admission point."""
+
+    model_config = ConfigDict(extra='forbid')
+
+    platform_supported: bool
+    source_verified: bool
+    patches_verified: bool
+    receipt_verified: bool
+    environment_verified: bool
+    binary_verified: bool
+    models_verified: bool
+    generation_permitted: bool
+    error_code: str = ''
+
+
+def evaluate_readiness(environment: ModuleEnvironment, *, strict: bool = True) -> AceMusicReadiness:
+    """Authoritative typed readiness for submission, execution and reporting.
+
+    ``strict=True`` (submission and the recheck immediately before launch)
+    rehashes the native binary, so readiness can change between submission
+    and execution. ``strict=False`` (status polling, inventory, queue
+    preview) uses bounded identity checks and never rehashes large files.
+    Missing or altered evidence blocks generation with a stable error code.
+    """
+    engine_root = environment.paths['ace_music']
+    platform_ok = supported('ace_music', environment)
+    source_ok = platform_ok and verify_pinned_source(engine_root)
+    patches_ok = source_ok and all(patch_state(engine_root, name) == 'applied' for name in PATCHES)
+    receipt = load_receipt(engine_root)
+    receipt_ok = (receipt is not None
+                  and receipt.source_commit == SOURCE_COMMIT
+                  and receipt.patches == dict(PATCHES))
+    environment_ok = receipt_ok and environment_verified(environment, 'ace_music')
+    binary = engine_root / 'target' / 'release' / 'acemusic'
+    binary_ok = False
+    if receipt is not None and receipt_ok and binary.is_file():
+        binary_ok = not strict or _sha256(binary) == receipt.binary_sha256
+    models_ok = receipt_ok and weights_ready(environment)
+    permitted = (platform_ok and source_ok and patches_ok and receipt_ok
+                 and environment_ok and binary_ok and models_ok)
+    if not platform_ok:
+        error_code = READINESS_ERROR_PLATFORM
+    elif not source_ok:
+        error_code = READINESS_ERROR_SOURCE
+    elif not patches_ok:
+        error_code = READINESS_ERROR_PATCHES
+    elif not receipt_ok:
+        error_code = READINESS_ERROR_RECEIPT
+    elif not binary_ok:
+        error_code = READINESS_ERROR_BINARY
+    elif not environment_ok:
+        error_code = READINESS_ERROR_ENVIRONMENT
+    elif not models_ok:
+        error_code = READINESS_ERROR_MODELS
+    else:
+        error_code = ''
+    return AceMusicReadiness(
+        platform_supported=platform_ok,
+        source_verified=source_ok,
+        patches_verified=patches_ok,
+        receipt_verified=receipt_ok,
+        environment_verified=environment_ok,
+        binary_verified=binary_ok,
+        models_verified=models_ok,
+        generation_permitted=permitted,
+        error_code=error_code,
+    )
+
+
+def _git_head_commit(engine_root: Path) -> str:
+    """Bounded .git HEAD identity read; never spawns git.
+
+    Returns the 40-hex commit HEAD points at, or '' when it cannot be
+    proven from bounded files. Detached HEADs store the commit directly;
+    a symbolic ref resolves through its tiny loose ref file. Packed refs,
+    worktree pointers, symlinks and anything else unusual fail closed.
+    """
+    git_dir = engine_root / '.git'
+    try:
+        if git_dir.is_symlink():
+            return ''
+        head = (git_dir / 'HEAD').read_text(encoding='utf-8', errors='replace').strip()
+        if head.startswith('ref:'):
+            ref_path = git_dir / head[len('ref:'):].strip()
+            if ref_path.is_symlink() or not ref_path.is_file() or ref_path.stat().st_size > 4096:
+                return ''
+            head = ref_path.read_text(encoding='utf-8', errors='replace').strip()
+        return head if re.fullmatch(r'[0-9a-f]{40}', head) else ''
+    except OSError:
+        return ''
+
+
+def _patch_identity_ok(name: str) -> bool:
+    """Bounded patch evidence: the digest-pinned patch file must be intact.
+
+    Application state was proven by the strict pass (``git apply --check``)
+    before the admission lock was taken; inside the lock only the bounded
+    file identity is rechecked, because the application check spawns git.
+    """
+    patch = patches_dir() / name
+    try:
+        if patch.is_symlink() or not patch.is_file():
+            return False
+        if patch.stat().st_size > MANIFEST_MAX_BYTES:
+            return False
+        return _sha256(patch) == PATCHES[name]
+    except OSError:
+        return False
+
+
+def evaluate_readiness_identity(environment: ModuleEnvironment) -> AceMusicReadiness:
+    """Bounded identity recheck for use inside the shared admission lock.
+
+    Submission runs the expensive strict verification (source git checks,
+    patch application, binary rehash and any weights rehash) outside the
+    admission lock and off the event loop. Immediately before job
+    registration, inside the lock, this function rechecks the same evidence
+    with bounded operations only: no subprocesses and no hashing of large
+    files. If installation or verification evidence changed since the
+    strict pass, generation is rejected and managed verification (setup)
+    is required; it never falls through to a full rehash inside the lock.
+    """
+    engine_root = environment.paths['ace_music']
+    platform_ok = supported('ace_music', environment)
+    receipt = load_receipt(engine_root)
+    receipt_ok = (receipt is not None
+                  and receipt.source_commit == SOURCE_COMMIT
+                  and receipt.patches == dict(PATCHES))
+    source_ok = platform_ok and _git_head_commit(engine_root) == SOURCE_COMMIT
+    patches_ok = source_ok and all(_patch_identity_ok(name) for name in PATCHES)
+    environment_ok = receipt_ok and environment_verified(environment, 'ace_music')
+    binary = engine_root / 'target' / 'release' / 'acemusic'
+    try:
+        binary_ok = receipt_ok and binary.is_file() and binary.stat().st_size > 0
+    except OSError:
+        binary_ok = False
+    models_ok = receipt_ok and weights_identity_matches(receipt, engine_root / 'models')
+    permitted = (platform_ok and source_ok and patches_ok and receipt_ok
+                 and environment_ok and binary_ok and models_ok)
+    if not platform_ok:
+        error_code = READINESS_ERROR_PLATFORM
+    elif not source_ok:
+        error_code = READINESS_ERROR_SOURCE
+    elif not patches_ok:
+        error_code = READINESS_ERROR_PATCHES
+    elif not receipt_ok:
+        error_code = READINESS_ERROR_RECEIPT
+    elif not binary_ok:
+        error_code = READINESS_ERROR_BINARY
+    elif not environment_ok:
+        error_code = READINESS_ERROR_ENVIRONMENT
+    elif not models_ok:
+        error_code = READINESS_ERROR_MODELS
+    else:
+        error_code = ''
+    return AceMusicReadiness(
+        platform_supported=platform_ok,
+        source_verified=source_ok,
+        patches_verified=patches_ok,
+        receipt_verified=receipt_ok,
+        environment_verified=environment_ok,
+        binary_verified=binary_ok,
+        models_verified=models_ok,
+        generation_permitted=permitted,
+        error_code=error_code,
+    )
+
+
 async def setup(context: InstallContext, download_models: bool) -> InstallOutcome:
     """Managed ACE Music installation/verification entry point.
 
     Called from :func:`module_install.install` and ``verify`` for the managed
-    engine root. Existing external or modified checkouts are preserved and
-    reported as manual outcomes; this function never resets user changes.
+    engine root. A missing managed target is cloned from the pinned source
+    and immediately recorded as owned so interrupted installs resume safely;
+    an existing target must be an owned managed checkout at the pinned
+    source. External, symlinked or unowned checkouts are preserved and
+    reported as manual outcomes; this function never resets user changes and
+    never uses ``git reset --hard``.
     """
     environment = context.environment
     identifier: ModuleId = 'ace_music'
@@ -346,22 +553,19 @@ async def setup(context: InstallContext, download_models: bool) -> InstallOutcom
             'Managed ACE Music setup requires ' + ', '.join(gaps)
             + '. Install these tools through your system package manager and rerun setup; no source or weights were changed.')
     target = context.confined(environment.paths[identifier])
-    if target.exists() and not is_managed(identifier, environment):
-        return InstallOutcome('manual',
-            'The configured ACE Music installation is external or modified. It is preserved; review it outside the managed installer.')
     if not is_managed(identifier, environment):
+        return InstallOutcome('manual',
+            'The configured ACE Music installation is external or symlinked. It is preserved unchanged; review it outside the managed installer.')
+    if not target.exists():
         context.update_detail('Cloning the pinned ACE Music source.')
         pin = SourcePin(f'https://github.com/{REPOSITORY}.git', SOURCE_COMMIT, '3.12')
         await _clone(context, identifier, pin, target)
-    else:
-        for name in (NO_AUTOSTART_PATCH, OWNERSHIP_PATCH):
-            state = patch_state(target, name)
-            if state in ('missing', 'mismatch'):
-                return InstallOutcome('manual',
-                    f'The ACE Music checkout is missing mandatory patch {name} or its content changed. The checkout is preserved; review the patches before reinstalling.')
-            if state == 'unapplied':
-                await context.run(
-                    ['git', 'apply', '--whitespace=nowarn', str(patches_dir() / name)], cwd=target)
+        # Record ownership immediately so an interrupted installation can be
+        # resumed without ever replacing an unowned checkout.
+        _record_owned(context, identifier, target, SOURCE_COMMIT)
+    elif not _owned(context, identifier, target, SOURCE_COMMIT):
+        return InstallOutcome('manual',
+            'The existing ACE Music checkout is not an owned managed installation. It is preserved unchanged; review it before reinstalling.')
     if not verify_pinned_source(target):
         return InstallOutcome('manual',
             'The ACE Music source is not at the pinned commit. It is preserved; no build was attempted.')
@@ -370,6 +574,14 @@ async def setup(context: InstallContext, download_models: bool) -> InstallOutcom
     if modifications:
         return InstallOutcome('manual',
             'The ACE Music checkout has unexpected source modifications. It is preserved; review them before building.')
+    for name in (NO_AUTOSTART_PATCH, OWNERSHIP_PATCH):
+        state = patch_state(target, name)
+        if state in ('missing', 'mismatch'):
+            return InstallOutcome('manual',
+                f'The ACE Music checkout is missing mandatory patch {name} or its content changed. The checkout is preserved; review the patches before reinstalling.')
+        if state == 'unapplied':
+            await context.run(
+                ['git', 'apply', '--whitespace=nowarn', str(patches_dir() / name)], cwd=target)
     for name in (NO_AUTOSTART_PATCH, OWNERSHIP_PATCH):
         if patch_state(target, name) != 'applied':
             return InstallOutcome('manual', f'Mandatory patch {name} could not be verified against the checkout.')
@@ -435,19 +647,33 @@ async def _run_output(argv: list[str]) -> str:
     return completed.stdout.decode('utf-8', errors='replace')
 
 
+NO_AUTOSTART_GUARD_SIGNATURE = 'autostart is disabled'
+NO_AUTOSTART_PROBE_TIMEOUT_SECONDS = 60.0
+
+
 async def verify_no_autostart(context: InstallContext, engine_root: Path) -> list[str]:
     """Test the compiled no-autostart guard without models.
 
     Runs the built CLI ``run`` against a deliberately absent loopback service
     with ``OPENFABRIC_ACEMUSIC_NO_AUTOSTART=1`` and a fresh isolated config.
-    Requires a bounded nonzero failure with no daemon, no listener, no model
-    download and no output. Returns problems; empty means the compiled binary
-    really includes the reviewed guard. A patch file in Git is not proof.
+    Requires the exact bounded no-autostart failure with no daemon, no
+    listener, no model download and no output. Returns problems; empty means
+    the compiled binary really includes the reviewed guard. A patch file in
+    Git is not proof, and neither a malformed argument, a missing lyrics
+    file, an invalid host nor an unrelated executable error counts as safety
+    verification.
     """
     from . import ace_music_runtime
     from .ace_music_contracts import AceMusicRequest
-    from .ace_music_runtime import AceMusicJobScratch, AceMusicRuntimePaths
+    from .ace_music_runtime import (
+        AceMusicJobScratch,
+        AceMusicRuntimePaths,
+        build_command_env,
+        build_service_env,
+        write_lyrics_file,
+    )
     import socket
+    from urllib.parse import urlsplit
 
     binary = engine_root / 'target' / 'release' / 'acemusic'
     if not binary.is_file():
@@ -455,17 +681,19 @@ async def verify_no_autostart(context: InstallContext, engine_root: Path) -> lis
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
         probe.bind(('127.0.0.1', 0))
         port = probe.getsockname()[1]
-    host = f'127.0.0.1:{port}'
+    # The upstream CLI requires a full URL, not a bare host:port.
+    host = f'http://127.0.0.1:{port}'
     workspace = context.confined(context.workspace / 'no-autostart')
     if workspace.exists():
         shutil.rmtree(workspace)
     workspace.mkdir(parents=True)
-    config_dir = workspace / 'config'
-    scratch_root = workspace / 'scratch'
-    config_dir.mkdir()
-    scratch = AceMusicJobScratch.create_under(scratch_root)
+    scratch = AceMusicJobScratch.create_under(workspace / 'scratch')
+    # The lyrics file is mandatory for the upstream run command even when empty.
+    write_lyrics_file(scratch, '')
     output = workspace / 'should-not-exist.wav'
-    request = AceMusicRequest(engine='ace_music', duration_seconds=1, prompt='no-autostart verification')
+    # Duration is omitted: the probe must fail at service lookup, never reach
+    # generation, and a model-led request avoids every duration bound.
+    request = AceMusicRequest(engine='ace_music', prompt='no-autostart verification')
     paths = AceMusicRuntimePaths(
         engine_root=engine_root, binary=binary,
         python=engine_root / '.venv' / 'bin' / 'python',
@@ -473,31 +701,59 @@ async def verify_no_autostart(context: InstallContext, engine_root: Path) -> lis
         target_release=engine_root / 'target' / 'release',
     )
     command = ace_music_runtime.build_run_command(paths, scratch, request, 1, output)
-    env = {**dict(os.environ),
-           'OPENFABRIC_ACEMUSIC_NO_AUTOSTART': '1',
-           'ACEMUSIC_HOST': host,
-           'XDG_CONFIG_HOME': str(config_dir),
-           'XDG_DATA_HOME': str(workspace / 'data'),
-           'XDG_CACHE_HOME': str(workspace / 'cache')}
+    # Reuse the isolated runtime environment builder (clears inherited
+    # ACEMUSIC_*/proxy/Python overrides, enables offline mode, the no-autostart
+    # guard and isolated XDG directories), then pin the deliberately absent
+    # loopback address through the verified-command environment helper.
+    env = build_command_env(
+        build_service_env(paths, scratch, '0' * 32, scratch.root / 'executor-receipt.json'),
+        host)
     problems: list[str] = []
     try:
-        completed = await run_owned_command(command, timeout=60, max_bytes=65536, env=env)
-    except (OSError, TimeoutError):
-        return ['bounded_run_failed']
-    if completed.returncode == 0:
-        problems.append('run_succeeded_without_service')
-    if output.exists():
-        problems.append('output_created')
-    if (config_dir / 'acemusic' / 'service.json').exists():
-        problems.append('service_announced')
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
-        listener.settimeout(1)
         try:
-            listener.connect((host.split(':')[0], port))
-            problems.append('listener_created')
-        except OSError:
-            pass
+            completed = await run_owned_command(
+                command, timeout=NO_AUTOSTART_PROBE_TIMEOUT_SECONDS, max_bytes=65536,
+                env=env, stderr=subprocess.STDOUT)
+            diagnostics = completed.stdout.decode('utf-8', errors='replace')
+            if completed.returncode == 0:
+                problems.append('run_succeeded_without_service')
+            elif NO_AUTOSTART_GUARD_SIGNATURE not in diagnostics:
+                problems.append('unexpected_failure')
+        except (OSError, TimeoutError):
+            problems.append('bounded_run_failed')
+        if output.exists():
+            problems.append('output_created')
+        if (scratch.config_dir / 'acemusic' / 'service.json').exists():
+            problems.append('service_announced')
+        for cache in (scratch.data_dir, scratch.cache_dir):
+            if cache.is_dir() and any(cache.rglob('*')):
+                problems.append('unexpected_download')
+                break
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+            listener.settimeout(1)
+            try:
+                listener.connect(('127.0.0.1', urlsplit(host).port or port))
+                problems.append('listener_created')
+            except OSError:
+                pass
+    finally:
+        # run_owned_command terminated every owned probe process; remove the
+        # bounded probe workspace so repeated verifications never accumulate.
+        shutil.rmtree(workspace, ignore_errors=True)
     return problems
+
+
+def _quarantine_path(destination: Path) -> Path:
+    """A quarantine slot that never overwrites earlier quarantined evidence."""
+    base = destination.with_name(destination.name + '.quarantine')
+    if not base.exists():
+        return base
+    counter = 1
+    while True:
+        candidate = base.with_name(f'{base.name}.{counter}')
+        if not candidate.exists():
+            return candidate
+        counter += 1
 
 
 async def _download_models(context: InstallContext, target: Path, receipt: AceMusicInstallReceipt) -> InstallOutcome:
@@ -509,13 +765,15 @@ async def _download_models(context: InstallContext, target: Path, receipt: AceMu
         destination = models_dir / entry.path
         destination.parent.mkdir(parents=True, exist_ok=True)
         existing = verified.get(entry.path)
-        if destination.is_file() and existing is not None and destination.stat().st_size == entry.bytes:
+        if (not destination.is_symlink() and destination.is_file()
+                and existing is not None and destination.stat().st_size == entry.bytes):
             # Preserve valid existing weight files without rehashing when the
-            # receipt already records their verified identity.
+            # receipt already records their verified identity. A symlinked
+            # destination is never trusted by size alone.
             continue
         if destination.is_file() or destination.is_symlink():
             # Unverified or mismatched existing file: quarantine, never overwrite.
-            os.replace(destination, destination.with_name(destination.name + '.quarantine'))
+            os.replace(destination, _quarantine_path(destination))
         context.update_detail(f'Downloading verified model file {entry.path}.')
         artifact = DownloadArtifact(url=model_download_url(manifest, entry.path),
                                     sha256=entry.sha256, bytes=entry.bytes)
@@ -529,7 +787,9 @@ async def _download_models(context: InstallContext, target: Path, receipt: AceMu
             bytes=entry.bytes, sha256=entry.sha256, size=stat.st_size, mtime_ns=stat.st_mtime_ns)
     receipt.models = verified
     write_receipt(target, receipt)
-    problems = verify_weights_strict(models_dir)
+    # The final strict pass rehashes up to ~10.8 GB; keep it off the event
+    # loop that drives install progress.
+    problems = await asyncio.to_thread(verify_weights_strict, models_dir)
     if problems:
         raise ModuleSetupError('artifact_integrity')
     return InstallOutcome('verified',

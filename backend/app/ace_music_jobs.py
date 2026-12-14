@@ -8,6 +8,7 @@ import logging
 import os
 import re
 import secrets
+import shutil
 import signal
 import sqlite3
 import subprocess
@@ -45,7 +46,7 @@ from .video_process import (
     spawn_owned,
     terminate_verified,
 )
-from .module_catalog import available_bytes
+from .module_catalog import available_bytes, configured_environment
 
 logger = logging.getLogger(__name__)
 
@@ -373,14 +374,45 @@ async def submit(request: AceMusicRequest, *, title: str = '') -> AceMusicJob:
 
     Admission follows the local_music pattern: one holder of the accelerator
     at a time, setup and queue reservations respected, platform/runtime/
-    weights verified, and disk budgeted for the real PCM format. Between the
-    final admission check and task registration nothing yields, so a queued
-    row can never exist without its scheduled task.
+    weights verified, and disk budgeted for the real PCM format.
+
+    Readiness is split into two categories so the shared admission lock is
+    never held across expensive work. Shutting-down and quarantine states
+    fail fast before any expensive work and are rechecked authoritatively
+    inside the lock:
+
+    1. Expensive verification (source pin, patch application, native binary
+       rehash, weights rehash when identity drifts) runs off the event loop
+       and outside the admission lock.
+    2. Fast admission checks (shutting down, durable quarantine, terms,
+       setup/queue ownership, shared-resource busy state, the bounded
+       runtime-identity recheck, disk budget) run inside the lock. Between
+       the final admission decision and task registration nothing yields,
+       so a queued row can never exist without its scheduled task.
+
+    If verification evidence changed between the expensive pass and the
+    lock, the bounded identity recheck rejects the submission; managed
+    verification (setup) is required again, never a bypass.
     """
     from .resource_admission import admission_lock, native_work_inflight, require_setup_idle
     from .music_queue_ownership import require_access
     from .video_jobs import work_busy as video_busy
     from .work_busy import other_work_busy
+    from . import module_ace_music
+
+    # Fail-fast states first: a shutting-down server or an active durable
+    # quarantine must not trigger expensive verification. Both are rechecked
+    # inside the lock below, where they are authoritative for races.
+    if _closing:
+        raise AceMusicError('ace_music_shutting_down', 503)
+    if quarantine_active():
+        raise AceMusicError('ace_music_worker_unverified', 503)
+
+    # Expensive verification first: off the event loop, outside the lock.
+    readiness = await asyncio.to_thread(
+        module_ace_music.evaluate_readiness, configured_environment(), strict=True)
+    if not readiness.generation_permitted:
+        raise AceMusicError(readiness.error_code, 502)
 
     async with admission_lock:
         if _closing:
@@ -394,11 +426,13 @@ async def submit(request: AceMusicRequest, *, title: str = '') -> AceMusicJob:
         require_access()
         if work_busy() or gpu_lock.locked() or native_work_inflight() or video_busy() or await other_work_busy():
             raise AceMusicError('ace_music_busy', 409)
-        supported, installed, _detail = ace_music_runtime.engine_status()
-        if not supported:
-            raise AceMusicError('ace_music_runtime_unsupported', 502)
-        if not installed:
-            raise AceMusicError('ace_music_engine_not_installed', 502)
+        # Bounded identity recheck inside the lock: reject when any
+        # verification evidence changed since the expensive pass. Bounded
+        # means no subprocesses and no large hashing, so this cannot stall
+        # admission or create lock waiters.
+        identity = module_ace_music.evaluate_readiness_identity(configured_environment())
+        if not identity.generation_permitted:
+            raise AceMusicError(identity.error_code, 502)
         _require_generation_space(request)
 
         job_id = secrets.token_hex(16)
@@ -438,7 +472,7 @@ async def _run_job(job: AceMusicJob) -> None:
     """Execute one generation job under GPU lease with verified cleanup."""
     from .ace_music_runtime import (
         AceMusicJobScratch, build_run_command, build_serve_command,
-        build_service_env, engine_status, resolve_paths, write_lyrics_file,
+        build_service_env, resolve_paths, write_lyrics_file,
     )
     from .video_process import WorkerOutputError, read_owned_output
 
@@ -475,11 +509,15 @@ async def _run_job(job: AceMusicJob) -> None:
                 paths = resolve_paths()
                 if paths is None:
                     raise AceMusicError('ace_music_engine_not_installed', 502)
-                supported, installed, _ = engine_status()
-                if not supported:
-                    raise AceMusicError('ace_music_runtime_unsupported', 502)
-                if not installed:
-                    raise AceMusicError('ace_music_engine_not_installed', 502)
+                # Strict recheck immediately before launch: readiness may
+                # have changed after submission (replaced binary, altered
+                # weights, removed receipt). No process starts on failure.
+                # Heavy hashing runs off the event loop.
+                from . import module_ace_music
+                readiness = await asyncio.to_thread(
+                    module_ace_music.evaluate_readiness, configured_environment(), strict=True)
+                if not readiness.generation_permitted:
+                    raise AceMusicError(readiness.error_code, 502)
 
                 scratch = AceMusicJobScratch.create_under(_scratch_root(job.id))
                 write_lyrics_file(scratch, job.request.lyrics)
@@ -548,8 +586,11 @@ async def _run_job(job: AceMusicJob) -> None:
                 finally:
                     # One owner handled stdout; the client is done or being
                     # terminated. Prove its group exited before anything else.
-                    await _reap_owned(client_proc, job.id, 'client', client_log_task)
-                    _store_identity(job.id, 'client', None)
+                    # A failed cleanup keeps the identity as durable evidence;
+                    # it is never released behind an "unverified" marker.
+                    reaped = await _reap_owned(client_proc, job.id, 'client', client_log_task)
+                    if reaped != 'quarantined':
+                        _store_identity(job.id, 'client', None)
 
                 if client_proc.returncode != 0:
                     raise AceMusicError('ace_music_generation_failed', 502)
@@ -560,7 +601,9 @@ async def _run_job(job: AceMusicJob) -> None:
                 # prove the service and the nested executor group are gone.
                 job.stage = 'stopping'
                 _store(job)
-                await _stop_service_verified(job.id, paths, service_proc, command_env, service_log_task)
+                await _stop_service_verified(
+                    job.id, paths, service_proc, command_env, service_log_task,
+                    announced_port=announced.port)
                 service_proc = None
                 await _join_drain(service_log_task)
                 service_log_task = None
@@ -782,18 +825,22 @@ async def _reap_owned(
     job_id: str,
     role: str = 'worker',
     drain_task: asyncio.Task[None] | None = None,
-) -> None:
+) -> Literal['exited', 'reaped', 'quarantined']:
     """Terminate an owned process if needed and prove its group exited.
 
     The bounded diagnostic drain task (if any) is joined first so no reader
     races this function; afterwards the pipes are drained to EOF and the
-    exit awaited. Failures quarantine the job instead of leaving a live
-    worker behind an "unverified" marker.
+    exit awaited. Returns a typed result: ``'exited'`` when the process was
+    already gone (or never supplied), ``'reaped'`` when this call proved the
+    group exited, and ``'quarantined'`` when cleanup could not be proven —
+    in which case the job is quarantined and callers must never release the
+    ownership identity.
     """
     if proc is None:
-        return
+        return 'exited'
     await _join_drain(drain_task)
-    if proc.returncode is None:
+    already_exited = proc.returncode is not None
+    if not already_exited:
         try:
             if sys.platform == 'win32':
                 await await_cleanup(kill_process_tree(proc))
@@ -813,7 +860,7 @@ async def _reap_owned(
         except (OSError, TimeoutError, RuntimeError, ValueError) as error:
             _quarantine(job_id)
             logger.warning('ACE Music job %s could not reap owned %s process %s: %r', job_id, role, proc.pid, error)
-            return
+            return 'quarantined'
     else:
         # Exited on its own: close any unread pipe so transports can finish.
         await _drain_to_eof(proc.stdout)
@@ -821,6 +868,8 @@ async def _reap_owned(
     if not _process_group_exited(proc.pid):
         _quarantine(job_id)
         logger.warning('ACE Music job %s owned %s process group %s still exists', job_id, role, proc.pid)
+        return 'quarantined'
+    return 'exited' if already_exited else 'reaped'
 
 
 async def _join_drain(task: asyncio.Task[None] | None) -> None:
@@ -931,24 +980,62 @@ async def _prove_executor_exit(job_id: str) -> bool:
         await asyncio.sleep(0.2)
 
 
+async def _verify_stop_port_owner(
+    service_proc: asyncio.subprocess.Process | None,
+    port: int,
+) -> bool:
+    """Whether the sole TCP listener on the private port is provably ours.
+
+    The pinned stop command may only target a port whose listener is the
+    owned service child of the owned supervisor. A foreign listener, an
+    unreadable port table, a dead service or a missing tool all fail closed
+    to the verified kill fallback instead of sending the stop command.
+    """
+    if sys.platform == 'win32' or service_proc is None:
+        return False
+    lsof = shutil.which('lsof')
+    if lsof is None:
+        return False
+    try:
+        result = await run_owned_command(
+            [lsof, '-nP', f'-iTCP:{port}', '-sTCP:LISTEN', '-t'],
+            timeout=10.0, max_bytes=4096,
+        )
+    except (OSError, TimeoutError, WorkerOutputError):
+        return False
+    if result.returncode != 0:
+        return False
+    lines = [line for line in result.stdout.decode('utf-8', 'replace').split() if line.isdigit()]
+    if len(lines) != 1:
+        return False
+    owned = _single_child_pid(service_proc.pid)
+    return owned is not None and owned == int(lines[0]) and _pid_alive(owned)
+
+
 async def _stop_service_verified(
     job_id: str,
     paths: ace_music_runtime.AceMusicRuntimePaths,
     service_proc: asyncio.subprocess.Process | None,
     env: dict[str, str],
     service_log_task: asyncio.Task[None] | None = None,
+    *,
+    announced_port: int | None = None,
 ) -> None:
     """Stop the private service with the pinned command; fall back to verified kill.
 
     The stop command never autostarts and targets only this job's private
-    host via ACEMUSIC_HOST; whichever service answers that port is ours by
-    confinement. After the command returns, the owned wrapper and its group
-    are verified separately, and the nested executor group proof must hold
-    before ownership records are cleared.
+    host via ACEMUSIC_HOST. F05: before it is sent, the port ownership is
+    verified — the sole TCP listener on the announced port must be the owned
+    service child of the owned supervisor — so a foreign listener can never
+    receive the stop command. After the command returns, the owned wrapper
+    and its group are verified separately, and the nested executor group
+    proof must hold before ownership records are cleared.
     """
     envelope, _legacy = _load_envelope(job_id)
     stopped = False
-    if envelope is not None and envelope.service is not None and service_proc is not None:
+    if (envelope is not None and envelope.service is not None and service_proc is not None
+            and announced_port is not None
+            and await _verify_stop_port_owner(service_proc, announced_port)):
         try:
             result = await run_owned_command(
                 ace_music_runtime.build_stop_command(paths),
@@ -997,10 +1084,10 @@ async def _cleanup_unproven(
     # service dies; give that proof a bounded window before quarantining.
     if await _prove_executor_exit(job_id):
         return
-    if _artifact(job_id, 'executor-worker.json').exists():
-        # A receipt without proof of group exit is durable evidence.
-        _quarantine(job_id)
-        logger.warning('ACE Music job %s retained unproven executor evidence', job_id)
+    # Unresolved executor ownership is durable evidence whether or not a
+    # receipt file survived: quarantine instead of guessing it away.
+    _quarantine(job_id)
+    logger.warning('ACE Music job %s retained unproven executor ownership', job_id)
 
 
 _PS_PROBE_TIMEOUT_SECONDS = 15.0
@@ -1047,11 +1134,14 @@ async def _wait_for_ready(
     while True:
         if _cancel_intent(job.id):
             raise AceMusicError('ace_music_cancelled', 409)
-        if loop.time() >= deadline:
-            raise AceMusicError('ace_music_start_timeout', 502)
-        if service_proc.returncode is not None:
-            raise AceMusicError('ace_music_start_failed', 502)
-        if announced is None:
+        # Typed state machine: exited and deadline failures raise; without a
+        # verified announcement the stage stays 'awaiting_announcement' and
+        # no probe result may advance it (announcement-before-listener).
+        stage = ace_music_runtime.startup_stage(
+            service_exited=service_proc.returncode is not None,
+            deadline_passed=loop.time() >= deadline,
+            announced=announced)
+        if stage == 'awaiting_announcement':
             candidate = ace_music_runtime.read_service_announcement(scratch.config_dir)
             if candidate is None:
                 await asyncio.sleep(0.2)
@@ -1061,6 +1151,10 @@ async def _wait_for_ready(
                 # The announcement does not belong to the owned supervisor.
                 raise AceMusicError('ace_music_worker_unverified', 503)
             announced = candidate
+            continue
+        if announced is None:
+            # Unreachable while the state machine holds; fail closed.
+            raise AceMusicError('ace_music_worker_unverified', 503)
         command_env = ace_music_runtime.build_command_env(env, announced.url)
         try:
             classification = await _probe_service(paths, command_env, announced)
@@ -1073,7 +1167,12 @@ async def _wait_for_ready(
                 raise AceMusicError('ace_music_start_failed', 502)
             await asyncio.sleep(_PROBE_INTERVAL_SECONDS)
             continue
-        if classification == 'ready':
+        stage = ace_music_runtime.startup_stage(
+            service_exited=service_proc.returncode is not None,
+            deadline_passed=loop.time() >= deadline,
+            announced=announced,
+            classification=classification)
+        if stage == 'ready':
             job.runtime_settings = ace_music_runtime.validated_runtime_settings()
             _store(job)
             return announced

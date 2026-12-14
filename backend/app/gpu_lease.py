@@ -46,6 +46,10 @@ async def gpu_lease(
     async with lock:
         async with admission_lock:
             require_access()
+            # F04: the pre-check above can be stale by the time the protected
+            # section is entered; recheck accelerator admission here so a
+            # quarantine (or access block) raised in between cannot be missed.
+            require_accelerator_available(engine=engine)
             owner = GpuOwner(reason, label.strip()[:200])
             _owners[lock] = owner
         try:

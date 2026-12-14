@@ -1,20 +1,26 @@
 """Tests for the ACE Music jobs module."""
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
 import os
+import platform
+import shutil
 import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
+import app.module_catalog as catalog_module
 from app.ace_music_contracts import AceMusicError, AceMusicJob, AceMusicRequest
 from app.ace_music_jobs import (
     _compute_sha256,
     _validate_audio,
     migrate,
 )
+from app.loop_isolation import scoped_admission_lock
 
 
 class MigrateTest(unittest.TestCase):
@@ -508,3 +514,278 @@ class ScratchConfinementTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+class ReadinessAdmissionTest(unittest.TestCase):
+    """F03: admission and execution use the authoritative typed readiness.
+
+    The real readiness evaluator runs against a fully built verified
+    fixture; only the process-spawn boundary is mocked so tests can prove
+    no subprocess starts when validation fails.
+    """
+
+    def setUp(self) -> None:
+        if sys.platform != 'darwin' or platform.machine() != 'arm64':
+            self.skipTest('ACE Music admission requires the Apple Silicon platform check')
+        db.get_db()
+        db.get_db().execute('DELETE FROM ace_music_jobs')
+        db.get_db().commit()
+        import app.ace_music_jobs as jobs_module
+        jobs_module._unverified.clear()
+        jobs_module._closing = False
+        # Event-loop isolation: this test's loops get a fresh admission lock
+        # instance; the production lock object is restored afterwards.
+        self._lock_stack = contextlib.ExitStack()
+        self.addCleanup(self._lock_stack.close)
+        self._lock_stack.enter_context(scoped_admission_lock())
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        from app.module_ace_music_test import build_ready_engine
+        self.fixture = build_ready_engine(self.root)
+        self.addCleanup(self._tmp.cleanup)
+        import app.config as config_module
+        import app.module_ace_music as ace_music_module
+        for patcher in (
+            patch.object(config_module, 'ACE_MUSIC_DIR', self.fixture.engine),
+            patch.dict(os.environ, {'OPENFABRIC_MODULE_ROOT': str(self.root)}),
+            patch.object(ace_music_module, 'SOURCE_COMMIT', self.fixture.commit),
+            patch('app.music_terms.require', return_value=None),
+            patch('app.resource_admission.require_setup_idle', return_value=None),
+            patch('app.music_queue_ownership.require_access', return_value=None),
+            patch('app.work_busy.other_work_busy', new=AsyncMock(return_value=False)),
+        ):
+            patcher.start()  # type: ignore[attr-defined]
+            self.addCleanup(patcher.stop)  # type: ignore[attr-defined]
+
+    def _paths(self) -> AceMusicRuntimePaths:
+        from app.ace_music_runtime import AceMusicRuntimePaths
+        return AceMusicRuntimePaths(
+            engine_root=self.fixture.engine,
+            binary=self.fixture.binary,
+            python=self.fixture.engine / '.venv' / 'bin' / 'python',
+            models_dir=self.fixture.engine / 'models',
+            target_release=self.fixture.engine / 'target' / 'release',
+        )
+
+    def _submit_expect(self, code: str) -> None:
+        from app.ace_music_jobs import submit
+        with self.assertRaises(AceMusicError) as ctx:
+            asyncio.run(submit(AceMusicRequest(engine='ace_music', prompt='readiness')))
+        self.assertEqual(ctx.exception.code, code)
+
+    def _run_job_expect(self, code: str) -> None:
+        from app.ace_music_jobs import _run_job
+        import app.ace_music_jobs as jobs_module
+        job = _new_job()
+        job.id = _unique_job_id()
+        _insert_job(job)
+        spawn = MagicMock()
+        with patch('app.ace_music_runtime.resolve_paths', return_value=self._paths()), \
+                patch.object(jobs_module, 'spawn_owned', spawn):
+            asyncio.run(_run_job(job))
+        spawn.assert_not_called()
+        self.assertEqual(job.status, 'failed')
+        self.assertEqual(job.error_code, code)
+
+    def test_submit_with_missing_weights_is_rejected(self) -> None:
+        shutil.rmtree(self.fixture.engine / 'models')
+        self._submit_expect('ace_music_models_unverified')
+
+    def test_submit_without_receipt_is_rejected(self) -> None:
+        import app.module_ace_music as ace_music_module
+        ace_music_module.receipt_path(self.fixture.engine).unlink()
+        self._submit_expect('ace_music_engine_not_installed')
+
+    def test_run_job_without_receipt_launches_no_subprocess(self) -> None:
+        import app.module_ace_music as ace_music_module
+        ace_music_module.receipt_path(self.fixture.engine).unlink()
+        self._run_job_expect('ace_music_engine_not_installed')
+
+    def test_run_job_with_replaced_binary_launches_no_subprocess(self) -> None:
+        self.fixture.binary.write_bytes(b'#!/bin/sh\nexit 0\n# replaced\n')
+        self._run_job_expect('ace_music_binary_unverified')
+
+    def test_readiness_change_between_submit_and_execution_blocks_launch(self) -> None:
+        # The job is recorded while everything verifies (as a successful
+        # submission would leave it); the binary is replaced afterwards, the
+        # exact late change between submission and execution that the strict
+        # pre-launch recheck must catch before any process starts.
+        import app.module_ace_music as ace_music_module
+        from app.ace_music_jobs import _run_job
+        job = _new_job()
+        job.id = _unique_job_id()
+        _insert_job(job)
+        readiness = ace_music_module.evaluate_readiness(
+            catalog_module.configured_environment(), strict=True)
+        self.assertTrue(readiness.generation_permitted, 'fixture must start fully verified')
+        self.fixture.binary.write_bytes(b'#!/bin/sh\nexit 0\n# replaced\n')
+        spawn = MagicMock()
+        with patch('app.ace_music_runtime.resolve_paths', return_value=self._paths()), \
+                patch.object(jobs_module, 'spawn_owned', spawn):
+            asyncio.run(_run_job(job))
+        spawn.assert_not_called()
+        self.assertEqual(job.status, 'failed')
+        self.assertEqual(job.error_code, 'ace_music_binary_unverified')
+
+
+_LISTENER_SOURCE = (
+    'import socket, time\n'
+    's = socket.socket()\n'
+    's.bind(("127.0.0.1", 0))\n'
+    's.listen(1)\n'
+    'print(s.getsockname()[1], flush=True)\n'
+    'time.sleep(30)\n'
+)
+
+
+class ProcessCleanupTest(unittest.IsolatedAsyncioTestCase):
+    """F05: typed reap results, identity safety, quarantine without receipts,
+    and port-ownership verification before the pinned stop command.
+
+    Critical scenarios run real subprocesses; only the failure injection
+    (killpg error) and the command spy are mocked.
+    """
+
+    def setUp(self) -> None:
+        if sys.platform == 'win32':
+            self.skipTest('POSIX process groups and pgrep/lsof unavailable')
+        db.get_db()
+        db.get_db().execute('DELETE FROM ace_music_jobs')
+        db.get_db().commit()
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.addCleanup(self._tmp.cleanup)
+
+    def tearDown(self) -> None:
+        db.get_db().execute('DELETE FROM ace_music_jobs')
+        db.get_db().commit()
+
+    def _new_job_id(self) -> str:
+        job = _new_job()
+        job.id = _unique_job_id()
+        _insert_job(job)
+        return job.id
+
+    async def _kill_group(self, proc: asyncio.subprocess.Process) -> None:
+        """Kill a start_new_session process group; a lone kill leaves the
+        listening child holding the stdout pipe and stalls the wait."""
+        import signal
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            if proc.returncode is None:
+                proc.kill()
+        await proc.wait()
+
+    async def _spawn_supervisor(self) -> tuple[asyncio.subprocess.Process, int, int]:
+        """Spawn a supervisor with one listening child; return (proc, child_pid, port)."""
+        listener = self.root / 'listener.py'
+        listener.write_text(_LISTENER_SOURCE)
+        supervisor = self.root / 'supervisor.py'
+        supervisor.write_text(
+            'import subprocess, sys, time\n'
+            f'child = subprocess.Popen([sys.executable, "{listener}"])\n'
+            'print(child.pid, flush=True)\n'
+            'time.sleep(30)\n')
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, str(supervisor),
+            stdout=asyncio.subprocess.PIPE, start_new_session=True)
+        async def read_int() -> int:
+            line = await asyncio.wait_for(proc.stdout.readline(), timeout=15)
+            return int(line.strip())
+        child_pid = await read_int()
+        port = await read_int()
+        return proc, child_pid, port
+
+    async def test_reap_failure_keeps_identity_and_quarantines(self) -> None:
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, '-c', 'import time; time.sleep(30)',
+            stdout=asyncio.subprocess.DEVNULL, start_new_session=True)
+        try:
+            job_id = self._new_job_id()
+            _store_identity = jobs_module._store_identity
+            _store_identity(job_id, 'client', _identity(proc.pid, 'a' * 32, str(self.root / 'r.json')))
+            with patch.object(jobs_module.os, 'killpg', side_effect=OSError('injected')):
+                result = await jobs_module._reap_owned(proc, job_id, 'client')
+            self.assertEqual(result, 'quarantined')
+            self.assertIn(job_id, jobs_module._unverified)
+            envelope, _legacy = jobs_module._load_envelope(job_id)
+            self.assertIsNotNone(envelope)
+            self.assertIsNotNone(envelope.client, 'failed cleanup must never release identity')
+            row = db.get_db().execute(
+                'SELECT quarantined FROM ace_music_jobs WHERE id=?', (job_id,)).fetchone()
+            self.assertEqual(int(row['quarantined']), 1)
+        finally:
+            proc.kill()
+            await proc.wait()
+
+    async def test_cleanup_unproven_quarantines_executor_without_receipt(self) -> None:
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, '-c', 'import time; time.sleep(30)',
+            stdout=asyncio.subprocess.DEVNULL, start_new_session=True)
+        try:
+            job_id = self._new_job_id()
+            proof = jobs_module.ace_music_runtime.AceMusicExecutorProof(
+                pid=proc.pid, pgid=proc.pid, supervisor_pid=proc.pid, token='b' * 32)
+            _store_identity = jobs_module._store_identity
+            _store_identity(job_id, 'service', _identity(proc.pid, 'b' * 32, str(self.root / 's.json')))
+            envelope, _legacy = jobs_module._load_envelope(job_id)
+            envelope.executor = proof
+            db.get_db().execute('UPDATE ace_music_jobs SET worker_json=? WHERE id=?',
+                                (envelope.model_dump_json(), job_id))
+            db.get_db().commit()
+            self.assertFalse(jobs_module._artifact(job_id, 'executor-worker.json').exists())
+            # No process objects are passed: the executor identity exists only
+            # as the durable envelope record, and the process it names is
+            # still alive, so the exit proof cannot succeed.
+            with patch.object(jobs_module, '_EXECUTOR_PROOF_TIMEOUT_SECONDS', 0.5):
+                await jobs_module._cleanup_unproven(job_id, None, None)
+            row = db.get_db().execute(
+                'SELECT quarantined FROM ace_music_jobs WHERE id=?', (job_id,)).fetchone()
+            self.assertEqual(int(row['quarantined']), 1,
+                             'unproven executor identity must quarantine even without a receipt')
+        finally:
+            proc.kill()
+            await proc.wait()
+
+    async def test_verify_stop_port_owner_accepts_only_owned_listener(self) -> None:
+        proc, child_pid, port = await self._spawn_supervisor()
+        try:
+            self.assertTrue(await jobs_module._verify_stop_port_owner(proc, port))
+            self.assertFalse(await jobs_module._verify_stop_port_owner(proc, port + 1))
+        finally:
+            await self._kill_group(proc)
+
+    async def test_stop_command_never_targets_foreign_port_owner(self) -> None:
+        proc, child_pid, port = await self._spawn_supervisor()
+        foreign = await asyncio.create_subprocess_exec(
+            sys.executable, str(self.root / 'listener.py'),
+            stdout=asyncio.subprocess.PIPE, start_new_session=True)
+        try:
+            line = await asyncio.wait_for(foreign.stdout.readline(), timeout=15)
+            foreign_port = int(line.strip())
+            job_id = self._new_job_id()
+            jobs_module._store_identity(job_id, 'service',
+                                        _identity(proc.pid, 'c' * 32, str(self.root / 'v.json')))
+            from app.ace_music_runtime import AceMusicRuntimePaths
+            paths = AceMusicRuntimePaths(
+                engine_root=self.root, binary=self.root / 'bin',
+                python=self.root / 'python', models_dir=self.root / 'models',
+                target_release=self.root / 'release')
+            real = jobs_module.run_owned_command
+            argvs: list[list[str]] = []
+            async def spy(argv, **kwargs):
+                argvs.append(list(argv))
+                return await real(argv, **kwargs)
+            # The announced port belongs to the foreign process: the stop
+            # command must be skipped and the verified kill fallback used.
+            with patch.object(jobs_module, 'run_owned_command', spy):
+                await jobs_module._stop_service_verified(
+                    job_id, paths, proc, {}, None, announced_port=foreign_port)
+            self.assertFalse([a for a in argvs if 'service' in a],
+                             'a foreign port listener must never receive the stop command')
+            self.assertIsNotNone(proc.returncode, 'fallback verified kill must run')
+            jobs_module._clear_quarantine(job_id)
+        finally:
+            for p in (proc, foreign):
+                if p.returncode is None:
+                    await self._kill_group(p)

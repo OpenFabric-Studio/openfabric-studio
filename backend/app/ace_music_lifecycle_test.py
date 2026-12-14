@@ -7,6 +7,7 @@ receipts. No mock may substitute for an actual process check.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import signal
@@ -29,6 +30,7 @@ from app.ace_music_contracts import AceMusicError, AceMusicJob, AceMusicRequest,
 from app.ace_music_fake_engine import main as _fake_main  # noqa: F401 (module import guard)
 from app.ace_music_jobs import _artifact, cancel, get, recover, shutdown, submit
 from app.ace_music_runtime import AceMusicRuntimePaths
+from app.loop_isolation import scoped_admission_lock
 
 _FAKE_SOURCE = Path(__file__).resolve().parent / 'ace_music_fake_engine.py'
 
@@ -61,11 +63,20 @@ class LifecycleTest(unittest.TestCase):
         db.get_db().commit()
         jobs_module._unverified.clear()
         jobs_module._closing = False
+        # Event-loop isolation: this test's loops get a fresh admission lock
+        # instance; the production lock object is restored afterwards.
+        self._lock_stack = contextlib.ExitStack()
+        self.addCleanup(self._lock_stack.close)
+        self._lock_stack.enter_context(scoped_admission_lock())
         self._tmp = tempfile.TemporaryDirectory()
         root = Path(self._tmp.name)
         self.root = root
         self.state_dir = root / 'state'
         self.state_dir.mkdir()
+        from app.module_ace_music_test import build_ready_engine
+        import app.config as config_module
+        import app.module_ace_music as ace_music_module
+        self.fixture = build_ready_engine(root / 'ready')
         self.binary = root / 'acemusic'
         self.binary.write_text(f'#!{sys.executable}\n{_FAKE_SOURCE.read_text()}')
         self.binary.chmod(0o755)
@@ -81,7 +92,14 @@ class LifecycleTest(unittest.TestCase):
             # Lifecycle tests focus on process ownership; the terms gate has
             # dedicated tests (T08) that patch the same boundary themselves.
             patch('app.music_terms.require', return_value=None),
-            patch.dict(os.environ, {'FAKE_STATE_DIR': str(self.state_dir)}),
+            # F03: execution rechecks authoritative typed readiness against
+            # real filesystem evidence before launching any process.
+            patch.object(config_module, 'ACE_MUSIC_DIR', self.fixture.engine),
+            patch.dict(os.environ, {
+                'FAKE_STATE_DIR': str(self.state_dir),
+                'OPENFABRIC_MODULE_ROOT': str(self.fixture.engine.parent.parent),
+            }),
+            patch.object(ace_music_module, 'SOURCE_COMMIT', self.fixture.commit),
         )
 
     def _patch(self, *patchers: object) -> None:
@@ -364,7 +382,11 @@ class LifecycleTest(unittest.TestCase):
         self._run(self._readiness_failure_body('wrong_backend', 'ace_music_runtime_unsupported'))
 
     def test_not_running_reported(self) -> None:
-        self._run(self._readiness_failure_body('not_running', 'ace_music_start_failed'))
+        # F06: running:false while the owned supervisor is alive is the
+        # transient pre-listener state (warming), bounded by the startup
+        # deadline; the failure mode is the deadline, not the probe.
+        with patch.object(runtime_module, 'STARTUP_TIMEOUT_SECONDS', 3.0):
+            self._run(self._readiness_failure_body('not_running', 'ace_music_start_timeout'))
 
     def test_unexpected_generating_fails(self) -> None:
         self._run(self._readiness_failure_body('generating', 'ace_music_worker_unverified'))
@@ -565,7 +587,8 @@ class ProcessHelperTest(unittest.TestCase):
                 sys.executable, '-c', 'import time; time.sleep(30)',
                 start_new_session=True)
             await asyncio.sleep(0.2)
-            await jobs_module._reap_owned(proc, 'reap-test')
+            result = await jobs_module._reap_owned(proc, 'reap-test')
+            self.assertEqual(result, 'reaped')
             self.assertIsNotNone(proc.returncode)
             self.assertTrue(_group_exited(proc.pid))
             self.assertNotIn('reap-test', jobs_module._unverified)

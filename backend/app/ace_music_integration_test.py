@@ -13,6 +13,7 @@ suites; mid-publication disk/DB failures by ace_music_publication_test.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import os
@@ -35,6 +36,7 @@ from app import db
 from app.ace_music_contracts import AceMusicJob, AceMusicRequest
 from app.ace_music_jobs import cancel, get, recover, shutdown, submit
 from app.ace_music_runtime import AceMusicRuntimePaths
+from app.loop_isolation import scoped_admission_lock
 
 _FAKE_SOURCE = Path(__file__).resolve().parent / 'ace_music_fake_engine.py'
 
@@ -94,6 +96,11 @@ class IntegrationHarness(unittest.TestCase):
         db.get_db().commit()
         jobs_module._unverified.clear()
         jobs_module._closing = False
+        # Event-loop isolation: this test's loops get a fresh admission lock
+        # instance; the production lock object is restored afterwards.
+        self._lock_stack = contextlib.ExitStack()
+        self.addCleanup(self._lock_stack.close)
+        self._lock_stack.enter_context(scoped_admission_lock())
         self._tmp = tempfile.TemporaryDirectory()
         root = Path(self._tmp.name)
         self.root = root
@@ -104,6 +111,10 @@ class IntegrationHarness(unittest.TestCase):
         self.binary = root / 'acemusic'
         self.binary.write_text(f'#!{sys.executable}\n{_FAKE_SOURCE.read_text()}')
         self.binary.chmod(0o755)
+        from app.module_ace_music_test import build_ready_engine
+        import app.config as config_module
+        import app.module_ace_music as ace_music_module
+        self.fixture = build_ready_engine(root / 'ready')
         self.paths = AceMusicRuntimePaths(
             engine_root=root,
             binary=self.binary,
@@ -114,10 +125,15 @@ class IntegrationHarness(unittest.TestCase):
             patch.object(runtime_module, 'resolve_paths', return_value=self.paths),
             patch.object(runtime_module, 'engine_status', return_value=(True, True, None)),
             patch('app.music_terms.require', return_value=None),
+            # F03: submission and pre-launch execution recheck authoritative
+            # typed readiness against real filesystem evidence.
+            patch.object(config_module, 'ACE_MUSIC_DIR', self.fixture.engine),
             patch.dict(os.environ, {
                 'FAKE_STATE_DIR': str(self.state_dir),
                 'XDG_CONFIG_HOME': str(self.config_home),
+                'OPENFABRIC_MODULE_ROOT': str(self.fixture.engine.parent.parent),
             }),
+            patch.object(ace_music_module, 'SOURCE_COMMIT', self.fixture.commit),
         ):
             patcher.start()  # type: ignore[attr-defined]
             self.addCleanup(patcher.stop)  # type: ignore[attr-defined]
