@@ -258,6 +258,52 @@ class PublicationTest(unittest.TestCase):
         self.assertEqual(after.status, 'done')
         self.assertEqual(len(self._track_rows(finished.id)), 1)
 
+    def test_corrupt_attached_audio_is_not_marked_successful(self) -> None:
+        # R04: recovery must validate the existing attached audio and its
+        # checksum before reconciling an interrupted publication to done.
+        # Corrupted audio is never a successful publication.
+        real_insert = jobs_module._insert_track
+
+        def attach_then_fail(*args: Any, **kwargs: Any) -> int:
+            track_id = real_insert(*args, **kwargs)
+            raise OSError('boom after attach')
+
+        finished = self._run(self._crash_body(
+            patch.object(jobs_module, '_insert_track', side_effect=attach_then_fail)))
+        row = db.get_db().execute(
+            'SELECT track_id FROM ace_music_jobs WHERE id=?', (finished.id,)).fetchone()
+        track = db.get_track(row['track_id'])
+        assert track is not None
+        audio = Path(track['audio_path'])
+        audio.write_bytes(b'corrupted-not-the-generated-audio')
+        self._run(recover_job(finished.id))
+        after = get(finished.id)
+        self.assertNotEqual(after.status, 'done')
+        self.assertEqual(after.error_code, 'ace_music_save_failed')
+        # The corrupted file is preserved and no second track is created.
+        self.assertEqual(audio.read_bytes(), b'corrupted-not-the-generated-audio')
+        self.assertEqual(len(self._track_rows(finished.id)), 1)
+
+    def test_recovery_never_duplicates_the_attached_track(self) -> None:
+        # R04: reconciling an interrupted publication attaches at most one
+        # track, no matter how many recovery passes run.
+        real_insert = jobs_module._insert_track
+
+        def attach_then_fail(*args: Any, **kwargs: Any) -> int:
+            track_id = real_insert(*args, **kwargs)
+            raise OSError('boom after attach')
+
+        finished = self._run(self._crash_body(
+            patch.object(jobs_module, '_insert_track', side_effect=attach_then_fail)))
+        self.assertEqual(len(self._track_rows(finished.id)), 1)
+        self._run(recover_job(finished.id))
+        self.assertEqual(get(finished.id).status, 'done')
+        self.assertEqual(len(self._track_rows(finished.id)), 1)
+        # A second recovery pass changes nothing.
+        self._run(recover_job(finished.id))
+        self.assertEqual(get(finished.id).status, 'done')
+        self.assertEqual(len(self._track_rows(finished.id)), 1)
+
     # ------------------------------------------------------------------
     # Conflicting or corrupt evidence
     # ------------------------------------------------------------------

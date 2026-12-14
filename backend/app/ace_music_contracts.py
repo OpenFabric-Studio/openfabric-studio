@@ -1,10 +1,11 @@
 """Bounded ACE Music V1 Flash requests, jobs and engine status."""
 from __future__ import annotations
 
+import re
 from pathlib import Path
-from typing import Literal, Self
+from typing import Annotated, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, model_validator
 
 from .contracts import Contract, SavedTrack
 
@@ -68,6 +69,31 @@ class AceMusicServiceAnnouncement(Contract):
     pid: int = Field(ge=1, strict=True)
 
 
+def _normalize_precision(value: object) -> object:
+    """Map the pinned upstream precision forms to the internal integer width.
+
+    Upstream ``acemusic/engine.py`` reports the LM worker's ``weight_precision``
+    verbatim in its ``ready`` event and echoes it as ``flash_precision`` in the
+    service info (``acemusic/backend/mlx/lm.py``: ``"BF16"`` for 16-bit,
+    ``"<bits>-bit"`` otherwise). Older fixtures and the legacy golden contract
+    carry the plain integer width. Both verified forms normalize here before
+    any comparison; unknown forms are contract violations, never coerced.
+    """
+    if isinstance(value, str):
+        if value == 'BF16':
+            return 16
+        match = re.fullmatch(r'([0-9]{1,2})-bit', value)
+        if match is not None:
+            return int(match.group(1))
+        raise ValueError('ace_music_precision_unrecognized')
+    return value
+
+
+AceMusicPrecision = Annotated[
+    int, Field(ge=1, le=64, strict=True), BeforeValidator(_normalize_precision),
+]
+
+
 class AceMusicRuntimeSettings(Contract):
     """Runtime settings actually validated from a ready private service."""
     model_config = ConfigDict(extra='forbid')
@@ -99,18 +125,45 @@ class AceMusicJobs(Contract):
     history_incomplete: bool = False
 
 
+def _normalize_time_signature(value: object) -> object:
+    """Accept the verified legacy integer form alongside upstream's string form.
+
+    Upstream ``parse_cot_metadata`` (``acemusic/lm/contract.py``) stringifies
+    the YAML value, so a real plan carries e.g. ``"4/4"``; the legacy golden
+    fixture (``Compatibility.test_run_modes.json``) carries the integer ``4``.
+    """
+    if isinstance(value, bool):
+        raise ValueError('ace_music_timesignature_invalid')
+    if isinstance(value, int):
+        if 1 <= value <= 64:
+            return str(value)
+        raise ValueError('ace_music_timesignature_invalid')
+    return value
+
+
+AceMusicTimeSignature = Annotated[
+    str, Field(min_length=1, max_length=16), BeforeValidator(_normalize_time_signature),
+]
+
+
 class AceMusicPlan(Contract):
     """Plan metadata inside an ``acemusic run --json`` result.
 
-    Field names and numeric types mirror upstream
-    ``src/tests/cli/golden/Compatibility.test_run_modes.json`` at the pinned
-    commit; unknown plan keys are contract violations, not silent metadata.
+    Upstream ``parse_cot_metadata`` (``acemusic/lm/contract.py``) emits any
+    subset of caption, bpm, keyscale, timesignature, duration and language:
+    fields with unavailable values are omitted, timesignature is a string,
+    and an empty plan object is legitimate. This is optional musical
+    metadata only — generation-integrity evidence (song id, effective seed,
+    output path/format, measured duration, audio integrity) stays mandatory
+    and strictly validated on :class:`AceMusicUpstreamResult`.
     """
     model_config = ConfigDict(extra='forbid', allow_inf_nan=False)
-    bpm: int = Field(ge=1, le=1000, strict=True)
-    keyscale: str = Field(min_length=1, max_length=64)
-    timesignature: int = Field(ge=1, le=64, strict=True)
-    duration: float = Field(gt=0, le=600.25)
+    caption: str | None = Field(default=None, min_length=1, max_length=4096)
+    bpm: int | None = Field(default=None, ge=1, le=1000, strict=True)
+    keyscale: str | None = Field(default=None, min_length=1, max_length=64)
+    timesignature: AceMusicTimeSignature | None = None
+    duration: float | None = Field(default=None, gt=0, le=600.25)
+    language: str | None = Field(default=None, min_length=1, max_length=40)
 
 
 class AceMusicUpstreamResult(Contract):
@@ -162,7 +215,10 @@ class AceMusicUpstreamStatus(Contract):
     host: str = Field(min_length=1, max_length=256)
     readiness: str | None = Field(default=None, max_length=40)
     language_model: str | None = Field(default=None, max_length=40)
-    precision: int | None = Field(default=None, ge=1, le=64, strict=True)
+    # The real MLX worker reports the string form ("4-bit"); legacy fixtures
+    # carry the integer width. Both normalize to the internal integer before
+    # the readiness comparison; null is only legitimate while warming.
+    precision: AceMusicPrecision | None = Field(default=None)
     audio: str | None = Field(default=None, max_length=40)
     device: str | None = Field(default=None, max_length=40)
     sheetsage2: bool | None = None

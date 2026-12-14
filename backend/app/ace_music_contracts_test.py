@@ -211,9 +211,10 @@ class AceMusicUpstreamResultTest(unittest.TestCase):
         self.assertEqual(result.format, 'wav')
         self.assertIsNotNone(result.plan)
         assert result.plan is not None
-        # Numeric plan values survive without string coercion.
+        # Numeric plan values survive without string coercion; the legacy
+        # numeric time signature is normalized to the accepted string form.
         self.assertEqual(result.plan.bpm, 96)
-        self.assertEqual(result.plan.timesignature, 4)
+        self.assertEqual(result.plan.timesignature, '4')
         self.assertEqual(result.plan.duration, 30)
         self.assertEqual(result.plan.keyscale, 'C major')
         self.assertEqual(result.score_file, '/tmp/openfabric-test/song.abc')

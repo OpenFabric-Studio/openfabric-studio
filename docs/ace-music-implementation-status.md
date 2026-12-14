@@ -1007,3 +1007,179 @@ model weights are unverified here — no compiled-binary build, no downloads,
 no GPU qualification (T12 not run); licensing review outstanding. GitHub
 commit SHA and remote-sync confirmation are recorded in the delivery report
 for this pass.
+
+## v4.2 — final runtime compatibility pass (R01–R06)
+
+Scope: complete the remaining runtime compatibility and safety corrections
+identified after the v4.1 handover (`21ba9298a15b79538f1026454c332df1382cc0d4`).
+No integration redesign; narrow scope; no new features. All work on `main`.
+
+### v4.2 R01 — real MLX precision compatibility (PASS)
+
+The upstream worker reports precision in string form (`"4-bit"`); the earlier
+contract accepted only the legacy integer form, so a real ready service would
+have failed admission.
+
+- `AceMusicPrecision` is now a bounded normalized integer: a `BeforeValidator`
+  accepts the verified integer forms (1–64, strict) and the recognized string
+  forms (`"4-bit"` → 4, `"BF16"` → 16); anything else raises
+  `ace_music_precision_unrecognized`. Normalization is bounded by regex and
+  range; validation is not weakened — wrong precision (`"8-bit"`) still fails
+  the readiness gate.
+- The only accepted ready runtime remains MLX 4-bit
+  (`RUNTIME_PROFILE = 'mlx-4bit'`, recorded in receipts).
+- The fake engine mirrors the real upstream string form by default; legacy
+  integer fixtures remain accepted by the contract.
+- Tests: precision normalization + wrong-precision rejection in
+  `ace_music_runtime_test.py` / `ace_music_lifecycle_test.py`.
+
+### v4.2 R02 — real generated metadata compatibility (PASS)
+
+Real upstream run results carry generated-metadata plan fields the old strict
+plan model rejected, and represent time signatures differently from the
+legacy fixtures.
+
+- `AceMusicPlan` now carries six accurately bounded typed OPTIONAL fields
+  (`caption`, `bpm`, `keyscale`, `timesignature`, `duration`, `language`)
+  with `extra='forbid'`; an empty plan object `{}` is valid.
+- `_normalize_time_signature` accepts the actual upstream representation and
+  the verified legacy fixture representation (integer 1–64 → string form;
+  booleans rejected).
+- Mandatory generation-integrity evidence (checksums, model revision, source
+  commit, runtime profile) stays strictly validated; plan fields are advisory
+  metadata only.
+- Tests: plan shape acceptance/rejection in `ace_music_runtime_test.py`,
+  lifecycle generation with a full plan in `ace_music_lifecycle_test.py`.
+
+### v4.2 R03 — installation/integrity evidence (PASS)
+
+Admission previously re-verified identity by re-reading and re-hashing large
+state inside the admission lock, and the installer could report success
+without validating every component.
+
+- `weights_identity_matches()` now cross-checks manifest bytes and sha256
+  against the verifier's own record, not just one side.
+- New `AceMusicIdentityEvidence` contract: the strict verification pass
+  captures what it actually proved (source commit, patch digests, binary
+  sha256/size/mtime, `Cargo.lock`/`uv.lock` digests, receipt digest, every
+  verified model file's size/mtime).
+- `evaluate_readiness_with_evidence()` runs the strict pass and returns
+  `(readiness, evidence)`; submit Phase 1 captures evidence off-lock
+  (`asyncio.to_thread`), Phase 2 rechecks inside the lock with
+  `evaluate_readiness_identity(environment, evidence)` — bounded by
+  construction: git HEAD, per-patch state, receipt re-read + digest, binary
+  stat, lock rehash, model stat identity. No large hashing in-lock. Evidence
+  is required: `None` evidence yields a platform error or
+  `READINESS_ERROR_RECEIPT`.
+- `_run_job` keeps its strict recheck inside the GPU lease (never takes the
+  admission lock there).
+- Installer `verify()` validates every component before reporting success;
+  a broken install returns a `manual` outcome with the failing error code and
+  is preserved unchanged.
+- Model downloads persist a per-file receipt after each verified file, so an
+  interrupted download resumes instead of restarting.
+- Tests: `module_ace_music_test.py` (IdentityEvidenceTest, download
+  isolation, installer verify, bounded readiness) and
+  `ace_music_admission_test.py` (mid-verification binary/lock tampering
+  prevents generation).
+
+### v4.2 R04 — cleanup/publication safeguards (PASS)
+
+Ten corrections in `ace_music_jobs.py`, each with regression coverage using
+real fake-engine subprocesses:
+
+1. A quarantined client reap now fails the job closed
+   (`ace_music_worker_unverified`): a successful CLI response never publishes
+   a track while cleanup is unproven.
+2. The affected process identity is kept until verified termination (the
+   identity is released only on a proven reap).
+3. The lease-internal cleanup is shielded (`await_cleanup`): repeated
+   cancellation cannot interrupt owned cleanup and strand an unproven worker.
+4. `_cleanup_unproven` isolates per-worker failures: one worker's cleanup
+   error no longer skips the others; every owned worker is attempted.
+5. Scratch files and ownership evidence survive while quarantine is
+   unresolved (verified recovery needs them); cleanup happens only when the
+   job is not quarantined.
+6. Recovery terminates verified owned clients/services before proving the
+   nested executor group exited: the executor's exit depends on the service
+   dying, so the old order waited out the proof deadline against a live
+   service and quarantined recoverable jobs.
+7. Nested executor evidence is checked even when the DB envelope is
+   incomplete or malformed: `_prove_executor_exit` falls back to the
+   on-disk receipt; `_recover_worker` lets disk evidence decide; a
+   proven-empty job supersedes the malformed row instead of being blocked by
+   it. No unrelated process is ever signaled; quarantine is never cleared
+   without verified evidence.
+8. The final service probe must return `ready` before the client launches;
+   a regressed/unavailable probe fails with `ace_music_start_failed`
+   (and the existing pre-generation liveness recheck fails closed with
+   `ace_music_worker_unverified`).
+9. Service ownership is rechecked immediately before generation.
+10. Recovery validates the existing attached audio and its checksum before
+    reconciling an interrupted publication to `done`; corrupted or missing
+    audio yields `ace_music_save_failed` and is preserved. An already-done
+    job keeps its status (a deleted track is never recreated), and at most
+    one track is ever attached across any number of recovery passes.
+
+New tests: repeated cancellation, unproven-cleanup non-publication,
+scratch/evidence survival, final-probe regression, corrupted attached audio,
+no duplicate track, recovery drain ordering — in
+`ace_music_lifecycle_test.py`, `ace_music_publication_test.py`,
+`ace_music_jobs_test.py`. One pre-existing malformed-envelope test was
+updated to the new disk-evidence contract (live executor evidence still
+quarantines; proven-empty supersedes).
+
+### v4.2 R05 — final verification
+
+Focused ACE suites (sequential): jobs+admission 66 OK (131.3s);
+lifecycle+publication+integration 56 OK (66.1s); seven new R04 tests OK
+(29.6s); six-module focused run 206 OK (230.9s); contracts 44 OK.
+R03 focused evidence: module tests 62 OK + admission 29 OK (91, 15.8s);
+jobs+installer 84 OK (8.6s).
+Full backend suite: 3625 tests OK (11 skipped), exit 0 (1186.9s) on the
+final code — v4.1's 3594 plus the 31 regression tests added across R01–R04.
+Strict mypy (solo, darwin/linux/win32): `ace_music_contracts.py` ×3 and
+`ace_music_jobs.py` ×3 (re-verified after the final edit) clean, plus
+`module_ace_music.py` ×3 and `module_install.py` ×3 from the R03 evidence
+(unchanged since) — 18/18 "Success: no issues found".
+Contracts: `generate_contracts.py --check` exit 0 — the ACE Music plan/status
+schemas are internal integration contracts and are not part of the generated
+frontend API schemas; no regeneration required.
+Frontend/desktop: no changed frontend, desktop, or shared-contract files in
+v4.2 — not re-run.
+`git diff --check`: clean.
+
+### v4.2 R06 — T12 hardware qualification procedure (documented, NOT RUN)
+
+`docs/ace-music-t12-qualification.md` records the reproducible qualification
+procedure for Apple Silicon macOS: toolchain prerequisites, managed source
+install with both digest-pinned patches, locked environment verification,
+compiled no-autostart check, pinned model manifest download + strict
+verification, admission, real generation, cancellation + cleanup,
+publication/playback, engine switching, and measured performance/memory.
+No weight downloads, no GPU inference, and no compiled-binary build were
+executed in this pass; T12 remains a maintainer-authorized gate. Production
+readiness is NOT claimed.
+
+### v4.2 handover — files, blockers, sync
+
+Modified (12, tracked): backend/app/ace_music_admission_test.py,
+backend/app/ace_music_contracts.py, backend/app/ace_music_contracts_test.py,
+backend/app/ace_music_fake_engine.py, backend/app/ace_music_jobs.py,
+backend/app/ace_music_jobs_test.py, backend/app/ace_music_lifecycle_test.py,
+backend/app/ace_music_publication_test.py, backend/app/ace_music_runtime_test.py,
+backend/app/module_ace_music.py, backend/app/module_ace_music_test.py,
+backend/app/module_install.py.
+New (1): docs/ace-music-t12-qualification.md.
+This section plus the R05 record are updated in the same commit.
+
+Outstanding blockers (unchanged, non-software): native ACE Music binary and
+model weights are unverified here — no compiled-binary build, no downloads,
+no GPU qualification (T12 not run); licensing review outstanding. One
+intermediate suite run under heavy load reported two transient failures:
+the optional-engine assertion `test_wan_and_rvc_happy_paths_check_local_files_only`
+(a provably hash-dependent flake — the substring `14b` inside a random job
+hash) and `test_deleted_track_of_done_job_is_not_recreated`. Neither
+reproduced on the final code: both pass on isolated re-run and the final
+full-suite run is clean. GitHub commit SHA and remote-sync confirmation are
+recorded in the delivery report for this pass.

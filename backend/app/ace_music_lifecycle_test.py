@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import io
 import json
 import os
 import signal
@@ -240,6 +241,63 @@ class LifecycleTest(unittest.TestCase):
     def test_cancel_during_generation(self) -> None:
         self._run(self._cancel_generating_body())
 
+    async def _repeated_cancel_body(self) -> None:
+        # R04: repeated cancellation must never interrupt owned cleanup: a
+        # second cancel request while the task is already cancelling must not
+        # re-cancel it, and the shielded cleanup runs to completion.
+        with patch.dict(os.environ, {'FAKE_RUN_MODE': 'slow'}):
+            job = await submit(AceMusicRequest(engine='ace_music', duration_seconds=10, prompt='repeated cancel'))
+            await self._await_stage(job.id, 'generating')
+            first = asyncio.create_task(cancel(job.id))
+            second = asyncio.create_task(cancel(job.id))
+            await asyncio.gather(first, second)
+            finished = await self._await_terminal(job.id)
+        self.assertEqual(finished.status, 'cancelled')
+        self.assertIsNone(finished.track)
+        self._assert_no_owned_processes(job.id)
+
+    def test_repeated_cancellation_cannot_interrupt_cleanup(self) -> None:
+        self._run(self._repeated_cancel_body())
+
+    async def _unproven_client_cleanup_body(self) -> None:
+        # R04: a successful CLI response must never publish a track while
+        # client cleanup is unprovable. Quarantine blocks publication and
+        # preserves scratch files and ownership evidence.
+        with patch.object(jobs_module, '_process_group_exited', return_value=False):
+            job = await submit(AceMusicRequest(engine='ace_music', duration_seconds=10, prompt='unproven cleanup'))
+            finished = await self._await_terminal(job.id, timeout=60.0)
+        self.assertEqual(finished.status, 'failed')
+        self.assertEqual(finished.error_code, 'ace_music_worker_unverified')
+        self.assertIsNone(finished.track)
+        self.assertIn(job.id, jobs_module._unverified)
+        envelope = jobs_module._load_envelope(job.id)[0]
+        self.assertIsNotNone(envelope)
+        assert envelope is not None
+        self.assertIsNotNone(envelope.client, 'client identity must survive quarantine')
+        self.assertTrue(jobs_module._scratch_root(job.id).exists(),
+                        'scratch must survive while quarantine is unresolved')
+
+    def test_unproven_client_cleanup_never_publishes(self) -> None:
+        self._run(self._unproven_client_cleanup_body())
+
+    def test_scratch_and_evidence_survive_unresolved_quarantine(self) -> None:
+        self._run(self._unproven_client_cleanup_body())
+
+    async def _regressing_probe_body(self) -> None:
+        # R04: the final readiness probe must return ready before the client
+        # launches. A service that regressed to warming after startup must
+        # never launch the client.
+        with patch.dict(os.environ, {'FAKE_PS_MODE': 'ready_then_warming'}):
+            job = await submit(AceMusicRequest(engine='ace_music', duration_seconds=10, prompt='regressing probe'))
+            finished = await self._await_terminal(job.id)
+        self.assertEqual(finished.status, 'failed')
+        self.assertEqual(finished.error_code, 'ace_music_start_failed')
+        self.assertIsNone(finished.track)
+        self._assert_no_owned_processes(job.id)
+
+    def test_final_readiness_regression_never_launches_client(self) -> None:
+        self._run(self._regressing_probe_body())
+
     async def _cancel_before_start_body(self) -> None:
         with patch.object(jobs_module, '_schedule', lambda job: None):
             job = await submit(AceMusicRequest(engine='ace_music', duration_seconds=10, prompt='never started'))
@@ -363,6 +421,23 @@ class LifecycleTest(unittest.TestCase):
 
     def test_warming_then_ready(self) -> None:
         self._run(self._warming_body())
+
+    def test_fake_engine_defaults_to_real_string_precision(self) -> None:
+        # R01: the fake engine mirrors the real MLX worker's string precision
+        # ("4-bit", as upstream engine.py echoes it) by default, so every
+        # fake-engine generation lifecycle exercises the real representation.
+        from app import ace_music_fake_engine as fake
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            (state / 'service-1234.pid').write_text(str(os.getpid()))
+            buffer = io.StringIO()
+            with patch.dict(os.environ, {'ACEMUSIC_HOST': 'http://127.0.0.1:1234',
+                                         'FAKE_STATE_DIR': str(state)}), \
+                    contextlib.redirect_stdout(buffer):
+                code = fake._ps([])
+        self.assertEqual(code, 0)
+        payload = json.loads(buffer.getvalue())
+        self.assertEqual(payload['precision'], '4-bit')
 
     async def _readiness_failure_body(self, mode: str, code: str) -> None:
         with patch.dict(os.environ, {'FAKE_PS_MODE': mode}):

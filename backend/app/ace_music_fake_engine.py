@@ -218,7 +218,16 @@ def _run(argv: list[str]) -> int:
         'seconds': 1.0,
         'file': str(output),
         'format': 'wav',
-        'plan': {'bpm': 120, 'keyscale': 'C', 'timesignature': 4, 'duration': 1},
+        'plan': {
+            # Realistic multilingual plan metadata in the real upstream shape:
+            # all six parse_cot_metadata fields, string timesignature.
+            'caption': '清晨的第一缕阳光',
+            'bpm': 120,
+            'keyscale': 'C',
+            'timesignature': '4/4',
+            'duration': 1.0,
+            'language': 'zh',
+        },
         'seed': reported_seed,
         'score_file': None,
         'score_format': None,
@@ -297,8 +306,24 @@ def _ps(argv: list[str]) -> int:
                               'audio': None, 'generating': None}))
         else:
             print(json.dumps({'running': True, 'readiness': 'ready', **base,
-                              'language_model': 'mlx', 'precision': 4,
+                              'language_model': 'mlx', 'precision': '4-bit',
                               'audio': 'mlx', 'device': 'cpu', 'generating': []}))
+        return 0
+    if mode == 'ready_then_warming':
+        counter = state_dir / f'ps-count-{port}'
+        seen = int(counter.read_text()) if counter.exists() else 0
+        counter.write_text(str(seen + 1))
+        if seen == 0:
+            # First probe confirms ready so startup completes...
+            print(json.dumps({'running': True, 'readiness': 'ready', **base,
+                              'language_model': 'mlx', 'precision': '4-bit',
+                              'audio': 'mlx', 'device': 'cpu', 'generating': []}))
+        else:
+            # ...then the service regresses to warming before the client
+            # launch: the final readiness probe must fail closed.
+            print(json.dumps({'running': True, 'readiness': 'warming', **base,
+                              'language_model': None, 'precision': None,
+                              'audio': None, 'generating': None}))
         return 0
     if mode == 'failed':
         print(json.dumps({'running': True, 'readiness': 'failed', **base,
@@ -306,10 +331,13 @@ def _ps(argv: list[str]) -> int:
         return 0
     ready_fields: dict[str, object] = {
         'running': True, 'readiness': 'ready', 'language_model': 'mlx',
-        'precision': 4, 'audio': 'mlx', 'device': 'cpu', 'generating': [],
+        # The real MLX worker reports the string precision ("4-bit"); the
+        # fake engine mirrors that form by default (legacy integer fixtures
+        # remain accepted by the contract).
+        'precision': '4-bit', 'audio': 'mlx', 'device': 'cpu', 'generating': [],
     }
     if mode == 'wrong_precision':
-        ready_fields['precision'] = 8
+        ready_fields['precision'] = '8-bit'
     elif mode == 'wrong_backend':
         ready_fields['language_model'] = 'cpu'
     elif mode == 'generating':

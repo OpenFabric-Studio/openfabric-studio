@@ -42,6 +42,8 @@ EXPECTED_CLI_VERSION = '0.1.1'
 MIN_RUST = (1, 89)
 MANIFEST_MAX_BYTES = 200_000
 RECEIPT_NAME = '.openfabric-ace-music-install.json'
+# The only runtime profile this integration accepts; receipts must record it.
+RUNTIME_PROFILE = 'mlx-4bit'
 
 # Mandatory local patches, checked in under external/patches/. Digests pin the
 # exact reviewed content; the installer verifies them before every apply.
@@ -104,6 +106,28 @@ class AceMusicInstallReceipt(Contract):
     environment_fingerprint: str = Field(pattern=r'^[0-9a-f]{64}$')
     runtime_profile: str
     installed_at: str
+    models: dict[str, AceMusicVerifiedModel] = Field(default_factory=dict)
+
+
+class AceMusicIdentityEvidence(Contract):
+    """Bounded verified-identity evidence produced by the strict pass.
+
+    The expensive verifier captures what it actually proved — native binary
+    digest/size/mtime, source pin, mandatory patches, dependency lock
+    digests, the install receipt itself and every verified model file — so
+    the bounded in-lock admission check can compare the *current* identity
+    against real evidence instead of mere existence. Bounded by
+    construction: at most 200 manifest files, tiny digests, no large blobs.
+    """
+
+    source_commit: str = Field(pattern=r'^[0-9a-f]{40}$')
+    patches: tuple[str, ...] = Field(default=(), max_length=16)
+    binary_sha256: str = Field(pattern=r'^[0-9a-f]{64}$')
+    binary_size: int = Field(ge=0, strict=True)
+    binary_mtime_ns: int = Field(ge=0, strict=True)
+    cargo_lock_sha256: str = Field(pattern=r'^[0-9a-f]{64}$')
+    uv_lock_sha256: str = Field(pattern=r'^[0-9a-f]{64}$')
+    receipt_sha256: str = Field(pattern=r'^[0-9a-f]{64}$')
     models: dict[str, AceMusicVerifiedModel] = Field(default_factory=dict)
 
 
@@ -286,7 +310,12 @@ def weights_identity_matches(receipt: AceMusicInstallReceipt | None, models_dir:
         current = identity.get(entry.path)
         if verified is None or current is None:
             return False
-        if verified.size != current.size or verified.mtime_ns != current.mtime_ns:
+        # The receipt must agree with the reviewed manifest on byte count and
+        # verified digest, and the file's current size/mtime must agree with
+        # the receipt: an incorrect receipt digest is rejected even when the
+        # sizes and timestamps happen to match.
+        if (verified.bytes != entry.bytes or verified.sha256 != entry.sha256
+                or verified.size != current.size or verified.mtime_ns != current.mtime_ns):
             return False
     return True
 
@@ -379,47 +408,134 @@ class AceMusicReadiness(BaseModel):
     error_code: str = ''
 
 
-def evaluate_readiness(environment: ModuleEnvironment, *, strict: bool = True) -> AceMusicReadiness:
-    """Authoritative typed readiness for submission, execution and reporting.
+def _readiness_error(platform_ok: bool, source_ok: bool, patches_ok: bool,
+                     receipt_ok: bool, environment_ok: bool, binary_ok: bool,
+                     models_ok: bool) -> str:
+    """Stable first-failure error code, shared by every readiness path."""
+    if not platform_ok:
+        return READINESS_ERROR_PLATFORM
+    if not source_ok:
+        return READINESS_ERROR_SOURCE
+    if not patches_ok:
+        return READINESS_ERROR_PATCHES
+    if not receipt_ok:
+        return READINESS_ERROR_RECEIPT
+    if not binary_ok:
+        return READINESS_ERROR_BINARY
+    if not environment_ok:
+        return READINESS_ERROR_ENVIRONMENT
+    if not models_ok:
+        return READINESS_ERROR_MODELS
+    return ''
 
-    ``strict=True`` (submission and the recheck immediately before launch)
-    rehashes the native binary, so readiness can change between submission
-    and execution. ``strict=False`` (status polling, inventory, queue
-    preview) uses bounded identity checks and never rehashes large files.
-    Missing or altered evidence blocks generation with a stable error code.
+
+def _receipt_ok(receipt: AceMusicInstallReceipt | None) -> bool:
+    """Receipt content must match the reviewed pin, patches and profile."""
+    return (receipt is not None
+            and receipt.source_commit == SOURCE_COMMIT
+            and receipt.patches == dict(PATCHES)
+            and receipt.runtime_profile == RUNTIME_PROFILE)
+
+
+def evaluate_readiness_with_evidence(
+        environment: ModuleEnvironment) -> tuple[AceMusicReadiness, AceMusicIdentityEvidence | None]:
+    """Authoritative strict readiness plus the bounded evidence it proves.
+
+    Expensive: rehashes the native binary, runs the git source/patch checks
+    and rehashes model weights on identity mismatch. Call off the event loop
+    and outside the admission lock, then pair the returned evidence with
+    :func:`evaluate_readiness_identity` for the bounded in-lock recheck.
+    Evidence is ``None`` whenever the strict pass did not fully verify.
     """
     engine_root = environment.paths['ace_music']
     platform_ok = supported('ace_music', environment)
     source_ok = platform_ok and verify_pinned_source(engine_root)
     patches_ok = source_ok and all(patch_state(engine_root, name) == 'applied' for name in PATCHES)
     receipt = load_receipt(engine_root)
-    receipt_ok = (receipt is not None
-                  and receipt.source_commit == SOURCE_COMMIT
-                  and receipt.patches == dict(PATCHES))
+    receipt_ok = _receipt_ok(receipt)
     environment_ok = receipt_ok and environment_verified(environment, 'ace_music')
     binary = engine_root / 'target' / 'release' / 'acemusic'
     binary_ok = False
+    binary_digest = ''
+    binary_size = 0
+    binary_mtime_ns = 0
     if receipt is not None and receipt_ok and binary.is_file():
-        binary_ok = not strict or _sha256(binary) == receipt.binary_sha256
+        try:
+            stat = binary.stat()
+            binary_digest = _sha256(binary)
+            binary_ok = binary_digest == receipt.binary_sha256
+            binary_size, binary_mtime_ns = stat.st_size, stat.st_mtime_ns
+        except OSError:
+            binary_ok = False
     models_ok = receipt_ok and weights_ready(environment)
     permitted = (platform_ok and source_ok and patches_ok and receipt_ok
                  and environment_ok and binary_ok and models_ok)
-    if not platform_ok:
-        error_code = READINESS_ERROR_PLATFORM
-    elif not source_ok:
-        error_code = READINESS_ERROR_SOURCE
-    elif not patches_ok:
-        error_code = READINESS_ERROR_PATCHES
-    elif not receipt_ok:
-        error_code = READINESS_ERROR_RECEIPT
-    elif not binary_ok:
-        error_code = READINESS_ERROR_BINARY
-    elif not environment_ok:
-        error_code = READINESS_ERROR_ENVIRONMENT
-    elif not models_ok:
-        error_code = READINESS_ERROR_MODELS
-    else:
-        error_code = ''
+    error_code = _readiness_error(platform_ok, source_ok, patches_ok, receipt_ok,
+                                  environment_ok, binary_ok, models_ok)
+    evidence: AceMusicIdentityEvidence | None = None
+    if permitted and receipt is not None and error_code == '':
+        try:
+            evidence = AceMusicIdentityEvidence(
+                source_commit=SOURCE_COMMIT,
+                patches=tuple(PATCHES),
+                binary_sha256=binary_digest,
+                binary_size=binary_size,
+                binary_mtime_ns=binary_mtime_ns,
+                cargo_lock_sha256=receipt.cargo_lock_sha256,
+                uv_lock_sha256=receipt.uv_lock_sha256,
+                receipt_sha256=_sha256(receipt_path(engine_root)),
+                models=dict(receipt.models),
+            )
+        except OSError:
+            evidence = None
+    return AceMusicReadiness(
+        platform_supported=platform_ok,
+        source_verified=source_ok,
+        patches_verified=patches_ok,
+        receipt_verified=receipt_ok,
+        environment_verified=environment_ok,
+        binary_verified=binary_ok,
+        models_verified=models_ok,
+        generation_permitted=permitted,
+        error_code=error_code,
+    ), evidence
+
+
+def evaluate_readiness(environment: ModuleEnvironment, *, strict: bool = True) -> AceMusicReadiness:
+    """Authoritative typed readiness for submission, execution and reporting.
+
+    ``strict=True`` (submission and the recheck immediately before launch)
+    rehashes the native binary and may rehash weights on identity mismatch,
+    so readiness can change between submission and execution. ``strict=False``
+    (status polling, inventory, queue preview) uses bounded identity checks
+    only and never rehashes large files. Missing or altered evidence blocks
+    generation with a stable error code.
+    """
+    if not strict:
+        return _evaluate_readiness_bounded(environment)
+    return evaluate_readiness_with_evidence(environment)[0]
+
+
+def _evaluate_readiness_bounded(environment: ModuleEnvironment) -> AceMusicReadiness:
+    """Bounded non-strict readiness: status, inventory and queue preview.
+
+    Never rehashes models: an identity mismatch reports the models as
+    unverified and leaves the strict rehash to setup/admission.
+    """
+    engine_root = environment.paths['ace_music']
+    platform_ok = supported('ace_music', environment)
+    source_ok = platform_ok and verify_pinned_source(engine_root)
+    patches_ok = source_ok and all(patch_state(engine_root, name) == 'applied' for name in PATCHES)
+    receipt = load_receipt(engine_root)
+    receipt_ok = _receipt_ok(receipt)
+    environment_ok = receipt_ok and environment_verified(environment, 'ace_music')
+    binary = engine_root / 'target' / 'release' / 'acemusic'
+    binary_ok = receipt_ok and binary.is_file()
+    models_ok = receipt_ok and weights_identity_matches(receipt, engine_root / 'models')
+    permitted = (platform_ok and source_ok and patches_ok and receipt_ok
+                 and environment_ok and binary_ok and models_ok)
+    error_code = _readiness_error(platform_ok, source_ok, patches_ok, receipt_ok,
+                                  environment_ok, binary_ok, models_ok)
     return AceMusicReadiness(
         platform_supported=platform_ok,
         source_verified=source_ok,
@@ -474,51 +590,84 @@ def _patch_identity_ok(name: str) -> bool:
         return False
 
 
-def evaluate_readiness_identity(environment: ModuleEnvironment) -> AceMusicReadiness:
+def _digest_or_none(path: Path) -> str:
+    """Bounded digest for tiny evidence files; '' when unreadable."""
+    try:
+        return _sha256(path)
+    except OSError:
+        return ''
+
+
+def _models_match_evidence(models_dir: Path,
+                           evidence_models: dict[str, AceMusicVerifiedModel]) -> bool:
+    """Cheap stat identity of manifest files must match the verified evidence."""
+    try:
+        current = model_files(models_dir)
+    except ValueError:
+        return False
+    if set(current) != set(evidence_models):
+        return False
+    return all(current[path].bytes == record.bytes
+               and current[path].sha256 == record.sha256
+               and current[path].size == record.size
+               and current[path].mtime_ns == record.mtime_ns
+               for path, record in evidence_models.items())
+
+
+def evaluate_readiness_identity(environment: ModuleEnvironment,
+                                evidence: AceMusicIdentityEvidence | None) -> AceMusicReadiness:
     """Bounded identity recheck for use inside the shared admission lock.
 
-    Submission runs the expensive strict verification (source git checks,
-    patch application, binary rehash and any weights rehash) outside the
-    admission lock and off the event loop. Immediately before job
-    registration, inside the lock, this function rechecks the same evidence
-    with bounded operations only: no subprocesses and no hashing of large
-    files. If installation or verification evidence changed since the
-    strict pass, generation is rejected and managed verification (setup)
-    is required; it never falls through to a full rehash inside the lock.
+    Submission runs the expensive strict verification
+    (:func:`evaluate_readiness_with_evidence`) outside the admission lock and
+    off the event loop. Immediately before job registration, inside the lock,
+    this function compares the *current* identity against the evidence the
+    strict pass actually proved: HEAD commit, mandatory patch digests, the
+    install receipt (digest and reviewed fields), the native binary's
+    size/mtime, dependency lock digests and every verified model file. Only
+    bounded operations run here — no subprocesses and no hashing beyond the
+    tiny receipt/lock/patch evidence files. Changed or missing evidence
+    rejects generation and requires explicit managed verification (setup);
+    it never falls through to a full rehash inside the lock.
     """
     engine_root = environment.paths['ace_music']
     platform_ok = supported('ace_music', environment)
+    if evidence is None:
+        # Missing evidence is never guessed at: managed verification required.
+        return AceMusicReadiness(
+            platform_supported=platform_ok,
+            source_verified=False,
+            patches_verified=False,
+            receipt_verified=False,
+            environment_verified=False,
+            binary_verified=False,
+            models_verified=False,
+            generation_permitted=False,
+            error_code=(READINESS_ERROR_PLATFORM if not platform_ok
+                        else READINESS_ERROR_RECEIPT),
+        )
+    source_ok = platform_ok and _git_head_commit(engine_root) == evidence.source_commit
+    patches_ok = (source_ok and set(evidence.patches) == set(PATCHES)
+                  and all(_patch_identity_ok(name) for name in PATCHES))
     receipt = load_receipt(engine_root)
-    receipt_ok = (receipt is not None
-                  and receipt.source_commit == SOURCE_COMMIT
-                  and receipt.patches == dict(PATCHES))
-    source_ok = platform_ok and _git_head_commit(engine_root) == SOURCE_COMMIT
-    patches_ok = source_ok and all(_patch_identity_ok(name) for name in PATCHES)
-    environment_ok = receipt_ok and environment_verified(environment, 'ace_music')
+    receipt_ok = (_receipt_ok(receipt)
+                  and _digest_or_none(receipt_path(engine_root)) == evidence.receipt_sha256)
     binary = engine_root / 'target' / 'release' / 'acemusic'
     try:
-        binary_ok = receipt_ok and binary.is_file() and binary.stat().st_size > 0
+        stat = binary.stat()
+        binary_ok = (receipt_ok and stat.st_size > 0
+                     and stat.st_size == evidence.binary_size
+                     and stat.st_mtime_ns == evidence.binary_mtime_ns)
     except OSError:
         binary_ok = False
-    models_ok = receipt_ok and weights_identity_matches(receipt, engine_root / 'models')
+    locks_ok = (_digest_or_none(engine_root / 'Cargo.lock') == evidence.cargo_lock_sha256
+                and _digest_or_none(engine_root / 'uv.lock') == evidence.uv_lock_sha256)
+    environment_ok = receipt_ok and locks_ok and environment_verified(environment, 'ace_music')
+    models_ok = receipt_ok and _models_match_evidence(engine_root / 'models', evidence.models)
     permitted = (platform_ok and source_ok and patches_ok and receipt_ok
                  and environment_ok and binary_ok and models_ok)
-    if not platform_ok:
-        error_code = READINESS_ERROR_PLATFORM
-    elif not source_ok:
-        error_code = READINESS_ERROR_SOURCE
-    elif not patches_ok:
-        error_code = READINESS_ERROR_PATCHES
-    elif not receipt_ok:
-        error_code = READINESS_ERROR_RECEIPT
-    elif not binary_ok:
-        error_code = READINESS_ERROR_BINARY
-    elif not environment_ok:
-        error_code = READINESS_ERROR_ENVIRONMENT
-    elif not models_ok:
-        error_code = READINESS_ERROR_MODELS
-    else:
-        error_code = ''
+    error_code = _readiness_error(platform_ok, source_ok, patches_ok, receipt_ok,
+                                  environment_ok, binary_ok, models_ok)
     return AceMusicReadiness(
         platform_supported=platform_ok,
         source_verified=source_ok,
@@ -625,7 +774,7 @@ async def setup(context: InstallContext, download_models: bool) -> InstallOutcom
         cargo_lock_sha256=_sha256(target / 'Cargo.lock'),
         uv_lock_sha256=_sha256(target / 'uv.lock'),
         environment_fingerprint=fingerprint,
-        runtime_profile='mlx-4bit',
+        runtime_profile=RUNTIME_PROFILE,
         installed_at=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
         models={},
     )
@@ -766,10 +915,13 @@ async def _download_models(context: InstallContext, target: Path, receipt: AceMu
         destination.parent.mkdir(parents=True, exist_ok=True)
         existing = verified.get(entry.path)
         if (not destination.is_symlink() and destination.is_file()
-                and existing is not None and destination.stat().st_size == entry.bytes):
-            # Preserve valid existing weight files without rehashing when the
-            # receipt already records their verified identity. A symlinked
-            # destination is never trusted by size alone.
+                and existing is not None
+                and existing.bytes == entry.bytes and existing.sha256 == entry.sha256
+                and destination.stat().st_size == entry.bytes):
+            # Preserve an existing weight file only when the receipt record
+            # matches the reviewed manifest (bytes and verified digest) and
+            # the file still carries that size. A receipt with an incorrect
+            # digest never skips a download, however plausible its size.
             continue
         if destination.is_file() or destination.is_symlink():
             # Unverified or mismatched existing file: quarantine, never overwrite.
@@ -785,8 +937,10 @@ async def _download_models(context: InstallContext, target: Path, receipt: AceMu
             raise ModuleSetupError('artifact_integrity')
         verified[entry.path] = AceMusicVerifiedModel(
             bytes=entry.bytes, sha256=entry.sha256, size=stat.st_size, mtime_ns=stat.st_mtime_ns)
-    receipt.models = verified
-    write_receipt(target, receipt)
+        # Persist verified progress after every downloaded+checked file, so
+        # an interrupted download resumes without re-verifying completed work.
+        receipt.models = dict(verified)
+        write_receipt(target, receipt)
     # The final strict pass rehashes up to ~10.8 GB; keep it off the event
     # loop that drives install progress.
     problems = await asyncio.to_thread(verify_weights_strict, models_dir)

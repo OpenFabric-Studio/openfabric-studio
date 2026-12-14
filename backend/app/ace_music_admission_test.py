@@ -430,18 +430,19 @@ class AsyncAdmissionIsolationTest(unittest.TestCase):
         return sum(1 for row in rows if json.loads(row[0]).get('status') == 'queued')
 
     def _stale_verifier(self, started: threading.Event,
-                        proceed: threading.Event) -> Callable[..., AceMusicReadiness]:
-        """Wrap the real evaluator: verify, signal, then wait for release.
+                        proceed: threading.Event) -> Callable[..., Any]:
+        """Wrap the real strict verifier: verify, signal, then wait for release.
 
         The result is captured *before* the signal, so whatever evidence
         changes while the verifier waits reaches the lock as a stale
-        "permitted" answer — exactly the race the bounded recheck must catch.
+        "permitted" answer — exactly the race the bounded evidence recheck
+        must catch.
         """
         import app.module_ace_music as ace_music_module
-        real = ace_music_module.evaluate_readiness
+        real = ace_music_module.evaluate_readiness_with_evidence
 
-        def stale(environment: ModuleEnvironment, *, strict: bool = True) -> AceMusicReadiness:
-            result = real(environment, strict=strict)
+        def stale(environment: ModuleEnvironment) -> Any:
+            result = real(environment)
             started.set()
             proceed.wait(timeout=30)
             return result
@@ -465,7 +466,7 @@ class AsyncAdmissionIsolationTest(unittest.TestCase):
                 spins += 1
                 await asyncio.sleep(0)
 
-        with patch.object(ace_music_module, 'evaluate_readiness',
+        with patch.object(ace_music_module, 'evaluate_readiness_with_evidence',
                           self._stale_verifier(started, proceed)):
             spinner = asyncio.create_task(spin())
             task = asyncio.create_task(submit(_request()))
@@ -493,7 +494,7 @@ class AsyncAdmissionIsolationTest(unittest.TestCase):
         import app.module_ace_music as ace_music_module
         started = threading.Event()
         proceed = threading.Event()
-        with patch.object(ace_music_module, 'evaluate_readiness',
+        with patch.object(ace_music_module, 'evaluate_readiness_with_evidence',
                           self._stale_verifier(started, proceed)):
             task = asyncio.create_task(submit(_request()))
             await asyncio.to_thread(started.wait, 30)
@@ -510,11 +511,51 @@ class AsyncAdmissionIsolationTest(unittest.TestCase):
     def test_identity_change_during_verification_prevents_generation(self) -> None:
         self._run(self._identity_change_body())
 
+    async def _binary_change_body(self) -> None:
+        import app.module_ace_music as ace_music_module
+        started = threading.Event()
+        proceed = threading.Event()
+        with patch.object(ace_music_module, 'evaluate_readiness_with_evidence',
+                          self._stale_verifier(started, proceed)):
+            task = asyncio.create_task(submit(_request()))
+            await asyncio.to_thread(started.wait, 30)
+            # The native executable is replaced while the strict verifier
+            # waits: the in-lock evidence recheck must catch the new identity.
+            self.fixture.binary.write_bytes(b'#!/bin/sh\nexit 1\n# replaced\n')
+            proceed.set()
+            with self.assertRaises(AceMusicError) as ctx:
+                await task
+        self.assertEqual(ctx.exception.code, 'ace_music_binary_unverified')
+        self.assertEqual(self._queued_rows(), 0)
+
+    def test_binary_change_during_verification_prevents_generation(self) -> None:
+        self._run(self._binary_change_body())
+
+    async def _lock_change_body(self) -> None:
+        import app.module_ace_music as ace_music_module
+        started = threading.Event()
+        proceed = threading.Event()
+        with patch.object(ace_music_module, 'evaluate_readiness_with_evidence',
+                          self._stale_verifier(started, proceed)):
+            task = asyncio.create_task(submit(_request()))
+            await asyncio.to_thread(started.wait, 30)
+            # A dependency lock changes after the strict pass: the bounded
+            # in-lock evidence recheck must reject instead of launching.
+            (self.fixture.engine / 'Cargo.lock').write_bytes(b'tampered-cargo-lock\n')
+            proceed.set()
+            with self.assertRaises(AceMusicError) as ctx:
+                await task
+        self.assertEqual(ctx.exception.code, 'ace_music_environment_unverified')
+        self.assertEqual(self._queued_rows(), 0)
+
+    def test_dependency_lock_change_during_verification_prevents_generation(self) -> None:
+        self._run(self._lock_change_body())
+
     async def _quarantine_change_body(self) -> None:
         import app.module_ace_music as ace_music_module
         started = threading.Event()
         proceed = threading.Event()
-        with patch.object(ace_music_module, 'evaluate_readiness',
+        with patch.object(ace_music_module, 'evaluate_readiness_with_evidence',
                           self._stale_verifier(started, proceed)):
             task = asyncio.create_task(submit(_request()))
             await asyncio.to_thread(started.wait, 30)

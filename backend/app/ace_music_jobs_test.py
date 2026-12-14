@@ -442,13 +442,83 @@ class RecoverWorkerTest(unittest.TestCase):
         recovered = _Job.model_validate_json(row['payload_json'])
         self.assertEqual(recovered.status, 'done')
 
-    def test_malformed_envelope_fails_closed(self) -> None:
+    def test_malformed_envelope_checks_disk_executor_evidence(self) -> None:
+        # R04: an incomplete DB envelope must never skip the nested executor
+        # check; live executor evidence on disk keeps the job quarantined.
+        import app.ace_music_jobs as jobs_module
+        from app.ace_music_runtime import AceMusicExecutorProof
+        job = _new_job()
+        job.id = _unique_job_id()
+        _insert_job(job, worker_json='{"version": 2, "service": {"pid": 1, "token": "nope", "receipt": "x"}}')
+        identity, pid = self._spawn_sleeper(job.id)
+        (_artifact(job.id, 'executor-worker.json')).write_text(AceMusicExecutorProof(
+            pid=pid, pgid=pid, supervisor_pid=identity.pid,
+            token=job.id).model_dump_json())
+        asyncio.run(recover())
+        self.assertIn(job.id, jobs_module._unverified)
+        self.assertTrue(self._process_alive(pid))
+
+    def test_malformed_envelope_without_evidence_supersedes(self) -> None:
+        # No receipts anywhere: nothing owned can remain, so the malformed
+        # row is superseded by a clean envelope and recovery completes.
+        import app.ace_music_jobs as jobs_module
         job = _new_job()
         job.id = _unique_job_id()
         _insert_job(job, worker_json='{"version": 2, "service": {"pid": 1, "token": "nope", "receipt": "x"}}')
         asyncio.run(recover())
-        import app.ace_music_jobs as jobs_module
-        self.assertIn(job.id, jobs_module._unverified)
+        self.assertNotIn(job.id, jobs_module._unverified)
+
+    def test_recovery_drains_service_before_executor_proof(self) -> None:
+        # R04: recovery must terminate verified owned clients/services BEFORE
+        # proving the nested executor group exited: the executor's exit
+        # depends on the supervised service dying. Proving the executor first
+        # waits out the deadline against a live service and quarantines a
+        # recoverable job.
+        import subprocess as _subprocess
+
+        job = _new_job()
+        job.id = _unique_job_id()
+        identity, service_pid = self._spawn_sleeper(job.id)
+        receipt = _artifact(job.id, 'executor-worker.json')
+        # The watcher exits when the supervised service dies, mirroring the
+        # parent-watcher relationship. It is double-forked so its exit is
+        # reaped by init and process accounting stays valid.
+        watcher_code = (
+            'import os, sys, time, json\n'
+            'if os.fork() == 0:\n'
+            '    os.setsid()\n'
+            '    me = os.getpid()\n'
+            '    proof = {"pid": me, "pgid": me, "supervisor_pid": SVC, "token": TOK}\n'
+            '    with open(RECEIPT, "w") as fh:\n'
+            '        fh.write(json.dumps(proof))\n'
+            '    while True:\n'
+            '        try:\n'
+            '            os.kill(SVC, 0)\n'
+            '        except ProcessLookupError:\n'
+            '            os._exit(0)\n'
+            '        time.sleep(0.05)\n'
+            'os._exit(0)\n'
+        ).replace('SVC', str(service_pid)).replace('TOK', repr(job.id)).replace('RECEIPT', repr(str(receipt)))
+        watcher = _subprocess.Popen([sys.executable, '-c', watcher_code], start_new_session=True)
+        deadline = time.monotonic() + 10
+        while not receipt.is_file() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(receipt.is_file(), 'watcher never wrote its receipt')
+        watcher_pid = json.loads(receipt.read_text())['pid']
+        try:
+            envelope = AceMusicWorkerEnvelope(service=identity)
+            _insert_job(job, worker_json=envelope.model_dump_json())
+            asyncio.run(recover())
+            self.assertFalse(self._process_alive(service_pid))
+            self.assertFalse(self._process_alive(watcher_pid))
+            self.assertNotIn(job.id, jobs_module._unverified)
+            self.assertFalse(receipt.exists())
+        finally:
+            try:
+                os.kill(watcher_pid, 9)
+            except ProcessLookupError:
+                pass
+            watcher.wait(timeout=10)
 
     def test_recovery_twice_is_safe(self) -> None:
         job = _new_job()

@@ -457,11 +457,18 @@ async def verify(context: InstallContext, identifier: ModuleId, *, download_mode
         if receipt is None:
             # No install receipt: run the full managed setup path.
             return await module_ace_music.setup(context, download_models)
-        if module_ace_music.verify_weights_strict(target / 'models'):
-            if not download_models:
-                return InstallOutcome('manual', 'ACE Music weights are missing or unverified. Rerun setup with model downloads to acquire the reviewed pinned files.')
+        # Validate executable, source, mandatory patches, environment,
+        # receipt and weights before any success is reported; a broken
+        # component never yields 'verified'.
+        readiness = module_ace_music.evaluate_readiness(context.environment, strict=True)
+        if not readiness.models_verified and download_models:
             return await module_ace_music._download_models(context, target, receipt)
-        return InstallOutcome('verified', 'ACE Music installation receipt and pinned weights verified.')
+        if not readiness.generation_permitted:
+            return InstallOutcome('manual',
+                'ACE Music installation failed integrity verification '
+                f'({readiness.error_code}). It is preserved unchanged; rerun setup to repair it.')
+        return InstallOutcome('verified',
+            'ACE Music executable, source, patches, environment and pinned weights verified.')
     if module.state == 'ready':
         return InstallOutcome('verified', 'Current bounded tool or runtime/model checks passed. No engine files were changed.')
     if identifier == 'music_beats':

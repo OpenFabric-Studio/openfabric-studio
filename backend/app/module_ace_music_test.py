@@ -242,6 +242,34 @@ class ReceiptAndWeightsTest(unittest.TestCase):
             self.assertFalse(ace_music.weights_ready(_env(self.root)))
         strict.assert_called_once()
 
+    def test_wrong_receipt_digest_rejected_even_when_identity_matches(self) -> None:
+        # R03: a receipt whose sha256 disagrees with the reviewed manifest is
+        # not trusted, even when every size and timestamp matches perfectly.
+        small = b'fixture-a'
+        manifest = ace_music.AceMusicModelManifest(
+            schema_version=1, repository=ace_music.REPOSITORY, revision=ace_music.MODEL_REVISION,
+            profile='mlx-4bit', total_bytes=len(small),
+            files=(ace_music.AceMusicModelFile(path='config.json', bytes=len(small),
+                                               sha256=hashlib.sha256(small).hexdigest(),
+                                               storage='raw'),))
+        receipt = self._receipt()
+        receipt.models = {'config.json': ace_music.AceMusicVerifiedModel(
+            bytes=len(small), sha256='f' * 64, size=len(small), mtime_ns=1)}
+        ace_music.write_receipt(self.engine, receipt)
+        identity = {'config.json': ace_music.AceMusicVerifiedModel(
+            bytes=len(small), sha256=hashlib.sha256(small).hexdigest(),
+            size=len(small), mtime_ns=1)}
+        with patch.object(ace_music, 'load_model_manifest', return_value=manifest), \
+                patch.object(ace_music, 'model_files', return_value=identity), \
+                patch.object(ace_music, 'verify_weights_strict',
+                             return_value=['config.json:hash']) as strict:
+            self.assertFalse(ace_music.weights_identity_matches(
+                ace_music.load_receipt(self.engine), self.engine / 'models'))
+            # The fast path rejects the incorrect digest; readiness then
+            # requires the strict content rehash before it can report ready.
+            self.assertFalse(ace_music.weights_ready(_env(self.root)))
+        strict.assert_called_once()
+
     def test_strict_detects_missing_size_hash_and_escape(self) -> None:
         manifest = ace_music.load_model_manifest()
         problems = ace_music.verify_weights_strict(self.engine / 'models')
@@ -453,8 +481,97 @@ class DownloadIsolationTest(unittest.TestCase):
         self.assertEqual(outcome.state, 'verified')
         self.assertEqual(destination.read_bytes(), small)
 
+    def test_interrupted_download_persists_progress_and_continues(self) -> None:
+        # R03: a failed download must not lose verified progress; the
+        # receipt is persisted per file and reruns resume safely.
+        env = _env(self.root)
+        context = _context(env)
+        content_a = b'first fixture file content'
+        content_b = b'second fixture file content'
+        digest_a = hashlib.sha256(content_a).hexdigest()
+        digest_b = hashlib.sha256(content_b).hexdigest()
+        manifest = ace_music.AceMusicModelManifest(
+            schema_version=1, repository=ace_music.REPOSITORY, revision=ace_music.MODEL_REVISION,
+            profile='mlx-4bit', total_bytes=len(content_a) + len(content_b),
+            files=(
+                ace_music.AceMusicModelFile(path='a.bin', bytes=len(content_a), sha256=digest_a, storage='raw'),
+                ace_music.AceMusicModelFile(path='b.bin', bytes=len(content_b), sha256=digest_b, storage='raw'),
+            ))
+        receipt = ace_music.AceMusicInstallReceipt(
+            schema_version=1, source_commit=ace_music.SOURCE_COMMIT, patches={},
+            binary_sha256='a' * 64, cargo_lock_sha256='b' * 64, uv_lock_sha256='c' * 64,
+            environment_fingerprint='d' * 64, runtime_profile='mlx-4bit', installed_at='now', models={})
+        state = {'failed_b': False}
+
+        async def flaky_download(artifact: Any, dest: Path, ctx: Any, **kwargs: Any) -> Path:
+            if artifact.sha256 == digest_b:
+                if not state['failed_b']:
+                    state['failed_b'] = True
+                    raise ModuleSetupError('download_failed')
+                content = content_b
+            else:
+                content = content_a
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(content)
+            return dest
+
+        with patch.object(ace_music, 'load_model_manifest', return_value=manifest), \
+                patch.object(ace_music, 'download_artifact', new=flaky_download):
+            with self.assertRaises(ModuleSetupError):
+                self._run(ace_music._download_models(context, self.engine, receipt))
+            # Per-file progress persisted atomically: file A is recorded
+            # verified even though file B failed mid-run.
+            partial = ace_music.load_receipt(self.engine)
+            assert partial is not None
+            self.assertIn('a.bin', partial.models)
+            self.assertNotIn('b.bin', partial.models)
+            # Safe continuation: the rerun keeps the verified file and
+            # completes the remaining download.
+            outcome = self._run(ace_music._download_models(context, self.engine, receipt))
+        self.assertEqual(outcome.state, 'verified')
+        updated = ace_music.load_receipt(self.engine)
+        assert updated is not None
+        self.assertIn('a.bin', updated.models)
+        self.assertIn('b.bin', updated.models)
+        self.assertEqual((self.engine / 'models' / 'a.bin').read_bytes(), content_a)
+        self.assertEqual((self.engine / 'models' / 'b.bin').read_bytes(), content_b)
+
     def _run(self, coro: Any) -> Any:
         return asyncio.run(coro)
+
+
+class InstallerVerifyTest(unittest.TestCase):
+    """R03: verify() validates every component before reporting success."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _run(self, coro: Any) -> Any:
+        return asyncio.run(coro)
+
+    def test_verify_rejects_broken_binary_integrity(self) -> None:
+        # The installer must never report 'verified' when the native
+        # executable's integrity has failed, even with a valid receipt.
+        from app import module_install
+        fixture = build_ready_engine(self.root)
+        context = _context(fixture.env)
+        fixture.binary.write_bytes(b'#!/bin/sh\nexit 1\n# replaced\n')
+        with patch.object(ace_music, 'SOURCE_COMMIT', fixture.commit):
+            outcome = self._run(module_install.verify(context, 'ace_music'))
+        self.assertEqual(outcome.state, 'manual')
+        self.assertIn('ace_music_binary_unverified', outcome.detail)
+
+    def test_verify_reports_verified_for_healthy_install(self) -> None:
+        from app import module_install
+        fixture = build_ready_engine(self.root)
+        context = _context(fixture.env)
+        with patch.object(ace_music, 'SOURCE_COMMIT', fixture.commit):
+            outcome = self._run(module_install.verify(context, 'ace_music'))
+        self.assertEqual(outcome.state, 'verified')
 
 
 class ModelIntegrityF07Test(unittest.TestCase):
@@ -790,11 +907,16 @@ def build_ready_engine(root: Path) -> ReadyEngineFixture:
         stat = path.stat()
         verified[entry.path] = AceMusicVerifiedModel(
             bytes=entry.bytes, sha256=entry.sha256, size=stat.st_size, mtime_ns=stat.st_mtime_ns)
+    # Dependency locks: real files with real digests in the receipt, so the
+    # bounded identity evidence comparison has genuine evidence to check.
+    (engine / 'Cargo.lock').write_bytes(b'fixture-cargo-lock\n')
+    (engine / 'uv.lock').write_bytes(b'fixture-uv-lock\n')
     receipt = AceMusicInstallReceipt(
         schema_version=1, source_commit=commit, patches=dict(ace_music.PATCHES),
         binary_sha256=hashlib.sha256(binary_bytes).hexdigest(),
-        cargo_lock_sha256='0' * 64, uv_lock_sha256='0' * 64,
-        environment_fingerprint=fingerprint, runtime_profile='test-fixture',
+        cargo_lock_sha256=hashlib.sha256(b'fixture-cargo-lock\n').hexdigest(),
+        uv_lock_sha256=hashlib.sha256(b'fixture-uv-lock\n').hexdigest(),
+        environment_fingerprint=fingerprint, runtime_profile=ace_music.RUNTIME_PROFILE,
         installed_at='2026-01-01T00:00:00Z', models=verified)
     ace_music.write_receipt(engine, receipt)
     return ReadyEngineFixture(env=env, engine=engine, commit=commit, receipt=receipt,
@@ -823,6 +945,21 @@ class ReadinessTest(unittest.TestCase):
         self.assertTrue(readiness.generation_permitted)
         self.assertEqual(readiness.error_code, '')
         self.assertTrue(self._readiness(strict=False).generation_permitted)
+
+    def test_bounded_readiness_never_rehashes_models(self) -> None:
+        # R03: status/inventory/queue-preview must never trigger a full
+        # model rehash; a stale receipt identity simply reports unverified.
+        receipt = ace_music.load_receipt(self.engine)
+        assert receipt is not None
+        for record in receipt.models.values():
+            record.mtime_ns += 1
+        ace_music.write_receipt(self.engine, receipt)
+        with patch.object(ace_music, 'verify_weights_strict',
+                          side_effect=AssertionError('bounded path must not rehash')):
+            readiness = self._readiness(strict=False)
+        self.assertFalse(readiness.models_verified)
+        self.assertFalse(readiness.generation_permitted)
+        self.assertEqual(readiness.error_code, ace_music.READINESS_ERROR_MODELS)
 
     def test_missing_weights_block_generation(self) -> None:
         shutil.rmtree(self.engine / 'models')
@@ -881,6 +1018,95 @@ class ReadinessTest(unittest.TestCase):
             readiness = ace_music.evaluate_readiness(env, strict=True)
         self.assertFalse(readiness.generation_permitted)
         self.assertEqual(readiness.error_code, ace_music.READINESS_ERROR_PLATFORM)
+
+
+class IdentityEvidenceTest(unittest.TestCase):
+    """R03: the strict pass captures bounded identity evidence and the
+    in-lock recheck compares the current installation against it."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.fixture = build_ready_engine(self.root)
+        self.env = self.fixture.env
+        self.engine = self.fixture.engine
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _evaluate(
+            self) -> tuple[ace_music.AceMusicReadiness,
+                           ace_music.AceMusicIdentityEvidence | None]:
+        with patch.object(ace_music, 'SOURCE_COMMIT', self.fixture.commit):
+            return ace_music.evaluate_readiness_with_evidence(self.env)
+
+    def _identity(
+            self, evidence: ace_music.AceMusicIdentityEvidence | None) -> ace_music.AceMusicReadiness:
+        with patch.object(ace_music, 'SOURCE_COMMIT', self.fixture.commit):
+            return ace_music.evaluate_readiness_identity(self.env, evidence)
+
+    def test_strict_pass_captures_verified_evidence(self) -> None:
+        readiness, evidence = self._evaluate()
+        self.assertTrue(readiness.generation_permitted)
+        self.assertIsNotNone(evidence)
+        assert evidence is not None
+        self.assertEqual(evidence.source_commit, self.fixture.commit)
+        self.assertEqual(evidence.binary_sha256,
+                         hashlib.sha256(self.fixture.binary_bytes).hexdigest())
+        self.assertEqual(evidence.binary_size, len(self.fixture.binary_bytes))
+        self.assertEqual(set(evidence.patches), set(ace_music.PATCHES))
+        self.assertEqual(evidence.models, self.fixture.receipt.models)
+        # An unchanged identity against captured evidence passes the recheck.
+        self.assertTrue(self._identity(evidence).generation_permitted)
+
+    def test_replaced_binary_rejected_by_evidence_recheck(self) -> None:
+        _readiness, evidence = self._evaluate()
+        assert evidence is not None
+        self.fixture.binary.write_bytes(b'#!/bin/sh\nexit 1\n# replaced\n')
+        identity = self._identity(evidence)
+        self.assertFalse(identity.binary_verified)
+        self.assertFalse(identity.generation_permitted)
+        self.assertEqual(identity.error_code, ace_music.READINESS_ERROR_BINARY)
+
+    def test_changed_dependency_lock_rejected_by_evidence_recheck(self) -> None:
+        _readiness, evidence = self._evaluate()
+        assert evidence is not None
+        (self.engine / 'uv.lock').write_bytes(b'tampered-uv-lock\n')
+        identity = self._identity(evidence)
+        self.assertFalse(identity.environment_verified)
+        self.assertFalse(identity.generation_permitted)
+        self.assertEqual(identity.error_code, ace_music.READINESS_ERROR_ENVIRONMENT)
+
+    def test_changed_model_file_rejected_by_evidence_recheck(self) -> None:
+        _readiness, evidence = self._evaluate()
+        assert evidence is not None
+        victim = self.engine / 'models' / next(iter(evidence.models))
+        victim.write_bytes(b'\x00' * victim.stat().st_size)  # same size, new mtime
+        identity = self._identity(evidence)
+        self.assertFalse(identity.models_verified)
+        self.assertFalse(identity.generation_permitted)
+        self.assertEqual(identity.error_code, ace_music.READINESS_ERROR_MODELS)
+
+    def test_missing_evidence_requires_managed_verification(self) -> None:
+        identity = self._identity(None)
+        self.assertFalse(identity.generation_permitted)
+        self.assertEqual(identity.error_code, ace_music.READINESS_ERROR_RECEIPT)
+
+    def test_removed_patch_rejected_by_evidence_recheck(self) -> None:
+        _readiness, evidence = self._evaluate()
+        assert evidence is not None
+        # Copy the real patches so the fixture never mutates the repo copy.
+        copies = self.root / 'patches-copy'
+        copies.mkdir()
+        for name in ace_music.PATCHES:
+            shutil.copyfile(ace_music.patches_dir() / name, copies / name)
+        with patch.object(ace_music, 'patches_dir', return_value=copies):
+            self.assertTrue(self._identity(evidence).generation_permitted)
+            (copies / ace_music.NO_AUTOSTART_PATCH).write_bytes(b'tampered\n')
+            identity = self._identity(evidence)
+        self.assertFalse(identity.patches_verified)
+        self.assertFalse(identity.generation_permitted)
+        self.assertEqual(identity.error_code, ace_music.READINESS_ERROR_PATCHES)
 
 
 class FreshInstallTest(unittest.TestCase):

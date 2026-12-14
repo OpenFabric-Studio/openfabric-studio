@@ -295,6 +295,71 @@ class ParseUpstreamResultTest(unittest.TestCase):
                 parse_upstream_result(raw, output, 42)
             self.assertEqual(ctx.exception.code, 'ace_music_invalid_result')
 
+    def test_plan_full_multilingual_metadata(self) -> None:
+        # R02: real plans carry the full parse_cot_metadata field set with a
+        # string timesignature (acemusic/lm/contract.py at the pin).
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / 'output.wav'
+            output.write_bytes(b'RIFF....WAVE')
+            raw = _golden_result_bytes(output, plan={
+                'caption': '清晨的第一缕阳光', 'bpm': 96, 'keyscale': 'C major',
+                'timesignature': '4/4', 'duration': 30.0, 'language': 'zh',
+            })
+            result = parse_upstream_result(raw, output, 42)
+            assert result.plan is not None
+            self.assertEqual(result.plan.caption, '清晨的第一缕阳光')
+            self.assertEqual(result.plan.bpm, 96)
+            self.assertEqual(result.plan.keyscale, 'C major')
+            self.assertEqual(result.plan.timesignature, '4/4')
+            self.assertEqual(result.plan.duration, 30.0)
+            self.assertEqual(result.plan.language, 'zh')
+
+    def test_plan_partial_and_empty_metadata(self) -> None:
+        # Upstream omits fields with unavailable values; an empty plan object
+        # is legitimate and never fails generation.
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / 'output.wav'
+            output.write_bytes(b'RIFF....WAVE')
+            result = parse_upstream_result(
+                _golden_result_bytes(output, plan={'bpm': 96}), output, 42)
+            assert result.plan is not None
+            self.assertEqual(result.plan.bpm, 96)
+            self.assertIsNone(result.plan.caption)
+            self.assertIsNone(result.plan.keyscale)
+            self.assertIsNone(result.plan.timesignature)
+            self.assertIsNone(result.plan.duration)
+            self.assertIsNone(result.plan.language)
+            empty = parse_upstream_result(_golden_result_bytes(output, plan={}), output, 42)
+            assert empty.plan is not None
+            for value in (empty.plan.caption, empty.plan.bpm, empty.plan.keyscale,
+                          empty.plan.timesignature, empty.plan.duration, empty.plan.language):
+                self.assertIsNone(value)
+
+    def test_plan_legacy_integer_timesignature_accepted(self) -> None:
+        # The legacy golden fixture carries the integer form; it normalizes
+        # to the upstream string representation.
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / 'output.wav'
+            output.write_bytes(b'RIFF....WAVE')
+            result = parse_upstream_result(_golden_result_bytes(output), output, 42)
+            assert result.plan is not None
+            self.assertEqual(result.plan.timesignature, '4')
+
+    def test_plan_invalid_values_rejected(self) -> None:
+        for bad in (
+            {'bpm': 0}, {'bpm': 'fast'}, {'bpm': True},
+            {'duration': -1}, {'duration': 601}, {'duration': float('inf')},
+            {'caption': ''}, {'timesignature': True}, {'timesignature': 0},
+            {'timesignature': 4.0}, {'mood': 'happy'},
+        ):
+            with tempfile.TemporaryDirectory() as tmp:
+                output = Path(tmp) / 'output.wav'
+                output.write_bytes(b'RIFF....WAVE')
+                raw = _golden_result_bytes(output, plan={'bpm': 96, **bad})
+                with self.assertRaises(AceMusicError) as ctx:
+                    parse_upstream_result(raw, output, 42)
+                self.assertEqual(ctx.exception.code, 'ace_music_invalid_result')
+
     def test_rejects_wrong_path(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp) / 'output.wav'
@@ -392,6 +457,22 @@ class ParseUpstreamStatusTest(unittest.TestCase):
         self.assertEqual(status.precision, 4)
         self.assertEqual(status.language_model, 'mlx')
         self.assertEqual(status.audio, 'mlx')
+
+    def test_string_precision_forms_normalize_to_integer(self) -> None:
+        # R01: the real MLX worker reports "4-bit" (upstream engine.py echoes
+        # the LM ready event's weight_precision); legacy fixtures carry ints.
+        for raw_precision, expected in (('4-bit', 4), ('8-bit', 8), ('BF16', 16)):
+            raw = json.dumps({'running': True, 'host': 'http://127.0.0.1:12345',
+                              'readiness': 'ready', 'precision': raw_precision}).encode()
+            self.assertEqual(parse_upstream_status(raw).precision, expected)
+
+    def test_malformed_precision_rejected(self) -> None:
+        for bad in ('banana', '4bit', '', '0-bit', '65-bit', '4- bit', True, 0, -4, 4.0):
+            raw = json.dumps({'running': True, 'host': 'http://127.0.0.1:12345',
+                              'precision': bad}).encode()
+            with self.assertRaises(AceMusicError) as ctx:
+                parse_upstream_status(raw)
+            self.assertEqual(ctx.exception.code, 'ace_music_invalid_status')
 
     def test_invalid_json_raises_distinguishable_error(self) -> None:
         with self.assertRaises(AceMusicError) as ctx:
@@ -685,6 +766,26 @@ class ClassifyReadinessTest(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 'ace_music_runtime_unsupported')
         with self.assertRaises(AceMusicError):
             classify_readiness(self._status(language_model='cpu'), self._announced())
+
+    def test_real_string_precision_is_the_expected_runtime(self) -> None:
+        # R01: "4-bit" normalizes to the required 4-bit profile and is accepted.
+        self.assertEqual(classify_readiness(self._status(precision='4-bit'),
+                                            self._announced()), 'ready')
+
+    def test_string_incompatible_precision_rejected(self) -> None:
+        for bad in ('8-bit', 'BF16'):
+            with self.assertRaises(AceMusicError) as ctx:
+                classify_readiness(self._status(precision=bad), self._announced())
+            self.assertEqual(ctx.exception.code, 'ace_music_runtime_unsupported')
+
+    def test_null_precision_allowed_warming_not_ready(self) -> None:
+        # Null precision is legitimate only while the service legitimately warms.
+        warming = self._status(readiness='warming', language_model=None,
+                               precision=None, audio=None, generating=None)
+        self.assertEqual(classify_readiness(warming, self._announced()), 'warming')
+        with self.assertRaises(AceMusicError) as ctx:
+            classify_readiness(self._status(precision=None), self._announced())
+        self.assertEqual(ctx.exception.code, 'ace_music_runtime_unsupported')
 
     def test_validated_settings_match_profile(self) -> None:
         settings = validated_runtime_settings()

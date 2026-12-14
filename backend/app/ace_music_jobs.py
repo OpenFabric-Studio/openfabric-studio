@@ -172,6 +172,13 @@ def _clear_quarantine(identifier: str) -> None:
     db.get_db().commit()
 
 
+def _quarantined(identifier: str) -> bool:
+    """Whether this one job carries unresolved durable quarantine."""
+    row = db.get_db().execute(
+        'SELECT quarantined FROM ace_music_jobs WHERE id=?', (identifier,)).fetchone()
+    return row is not None and int(row['quarantined']) == 1
+
+
 def quarantine_active(exclude: str | None = None) -> bool:
     """Whether any unresolved durable quarantine exists (shared admission check)."""
     ensure_schema()
@@ -409,8 +416,10 @@ async def submit(request: AceMusicRequest, *, title: str = '') -> AceMusicJob:
         raise AceMusicError('ace_music_worker_unverified', 503)
 
     # Expensive verification first: off the event loop, outside the lock.
-    readiness = await asyncio.to_thread(
-        module_ace_music.evaluate_readiness, configured_environment(), strict=True)
+    # The strict pass returns the bounded identity evidence the in-lock
+    # recheck below compares the current installation against.
+    readiness, evidence = await asyncio.to_thread(
+        module_ace_music.evaluate_readiness_with_evidence, configured_environment())
     if not readiness.generation_permitted:
         raise AceMusicError(readiness.error_code, 502)
 
@@ -426,11 +435,11 @@ async def submit(request: AceMusicRequest, *, title: str = '') -> AceMusicJob:
         require_access()
         if work_busy() or gpu_lock.locked() or native_work_inflight() or video_busy() or await other_work_busy():
             raise AceMusicError('ace_music_busy', 409)
-        # Bounded identity recheck inside the lock: reject when any
-        # verification evidence changed since the expensive pass. Bounded
-        # means no subprocesses and no large hashing, so this cannot stall
-        # admission or create lock waiters.
-        identity = module_ace_music.evaluate_readiness_identity(configured_environment())
+        # Bounded identity recheck inside the lock: compare the current
+        # installation against the evidence the expensive pass proved.
+        # Bounded means no subprocesses and no large hashing, so this cannot
+        # stall admission or create lock waiters.
+        identity = module_ace_music.evaluate_readiness_identity(configured_environment(), evidence)
         if not identity.generation_permitted:
             raise AceMusicError(identity.error_code, 502)
         _require_generation_space(request)
@@ -555,10 +564,15 @@ async def _run_job(job: AceMusicJob) -> None:
                 # Client/control commands talk only to the verified announced
                 # address of the owned service.
                 command_env = ace_music_runtime.build_command_env(env, announced.url)
-                # Recheck service ownership immediately before run: a race can
-                # still kill the service after readiness; the no-autostart
-                # guard must fail closed rather than launch a detached daemon.
-                await _probe_service(paths, command_env, announced)
+                # Recheck service ownership immediately before generation: the
+                # owned service must still be running, and the final bounded
+                # probe must confirm the announced service is READY. A race
+                # can kill or stall the service after readiness; a warming or
+                # unavailable probe never launches the client.
+                if service_proc.returncode is not None:
+                    raise AceMusicError('ace_music_worker_unverified', 503)
+                if await _probe_service(paths, command_env, announced) != 'ready':
+                    raise AceMusicError('ace_music_start_failed', 502)
 
                 # Run the generation client. stdout is read concurrently with
                 # execution, so a full pipe can never prevent the exit.
@@ -588,9 +602,12 @@ async def _run_job(job: AceMusicJob) -> None:
                     # terminated. Prove its group exited before anything else.
                     # A failed cleanup keeps the identity as durable evidence;
                     # it is never released behind an "unverified" marker.
+                    # Unproven cleanup quarantines the job, and a quarantined
+                    # job never publishes: track creation is unreachable.
                     reaped = await _reap_owned(client_proc, job.id, 'client', client_log_task)
-                    if reaped != 'quarantined':
-                        _store_identity(job.id, 'client', None)
+                    if reaped == 'quarantined':
+                        raise AceMusicError('ace_music_worker_unverified', 503)
+                    _store_identity(job.id, 'client', None)
 
                 if client_proc.returncode != 0:
                     raise AceMusicError('ace_music_generation_failed', 502)
@@ -668,7 +685,10 @@ async def _run_job(job: AceMusicJob) -> None:
             finally:
                 # Inside the GPU lease: every owned worker must be proven
                 # exited, or the job is quarantined before admission releases.
-                await _cleanup_unproven(job.id, service_proc, client_proc, service_log_task, client_log_task)
+                # The whole cleanup is shielded so repeated cancellation can
+                # never interrupt it and leave an unproven worker behind.
+                await await_cleanup(_cleanup_unproven(
+                    job.id, service_proc, client_proc, service_log_task, client_log_task))
     except AceMusicError as error:
         logger.warning('ACE Music job %s failed: %s', job.id, error.code)
         job.status = 'cancelled' if error.code == 'ace_music_cancelled' else 'failed'
@@ -697,7 +717,9 @@ async def _run_job(job: AceMusicJob) -> None:
         _store(job)
     finally:
         await _join_drain(service_log_task)
-        if scratch is not None:
+        # Scratch files and ownership evidence survive while quarantine is
+        # unresolved: a later verified recovery needs them as evidence.
+        if scratch is not None and not _quarantined(job.id):
             scratch.cleanup()
         _tasks.pop(job.id, None)
 
@@ -738,7 +760,12 @@ def _store_identity(identifier: str, role: str, identity: WorkerIdentity | None)
     """
     if role not in _ROLE_RECEIPTS:
         raise ValueError('ace_music_unknown_ownership_role')
-    envelope, _legacy = _load_envelope(identifier)
+    try:
+        envelope, _legacy = _load_envelope(identifier)
+    except (ValidationError, json.JSONDecodeError, sqlite3.Error):
+        # A malformed row is superseded by a clean envelope; its receipt
+        # files remain on disk as the durable proof recovery verifies.
+        envelope = None
     if envelope is None:
         envelope = ace_music_runtime.AceMusicWorkerEnvelope()
     setattr(envelope, role, identity)
@@ -943,7 +970,12 @@ async def _prove_executor_exit(job_id: str) -> bool:
     The receipt is cleared only after the group is gone or a clean withdrawal
     is observed; a stale receipt with a live group keeps the evidence.
     """
-    envelope, _legacy = _load_envelope(job_id)
+    try:
+        envelope, _legacy = _load_envelope(job_id)
+    except (ValidationError, json.JSONDecodeError, sqlite3.Error):
+        # A malformed DB envelope must never hide the on-disk receipt
+        # evidence: fall through to the receipt-only fallback below.
+        envelope = None
     receipt_path = _artifact(job_id, 'executor-worker.json')
     proof = envelope.executor if envelope is not None else None
     if proof is None:
@@ -1079,7 +1111,12 @@ async def _cleanup_unproven(
         (service_proc, 'service', service_log_task),
     ):
         if proc is not None:
-            await _reap_owned(proc, job_id, role, drain)
+            try:
+                await _reap_owned(proc, job_id, role, drain)
+            except Exception:
+                # One worker's cleanup failure must never skip the others;
+                # every owned worker is attempted and its evidence retained.
+                logger.exception('ACE Music job %s cleanup of owned %s raised', job_id, role)
     # The executor watchdog terminates the nested group shortly after the
     # service dies; give that proof a bounded window before quarantining.
     if await _prove_executor_exit(job_id):
@@ -1302,20 +1339,17 @@ async def _recover_worker(identifier: str) -> bool:
         envelope, legacy = _load_envelope(identifier)
     except (ValidationError, json.JSONDecodeError, sqlite3.Error):
         logger.warning('ACE Music job %s has malformed ownership evidence', identifier)
-        return False
+        # The envelope is unusable, but disk evidence still decides: the
+        # executor receipt and worker receipts are checked below, and a
+        # proven-empty job supersedes the malformed row instead of being
+        # blocked by it.
+        envelope, legacy = None, None
     identities: list[WorkerIdentity] = []
     if envelope is not None:
         for role in _OWNERSHIP_ROLES:
             identity = getattr(envelope, role)
             if identity is not None:
                 identities.append(identity)
-        if envelope.executor is not None:
-            # Prove the nested executor group exited through process
-            # accounting; an unproven group blocks cleanup instead of being
-            # guessed away.
-            if not await _prove_executor_exit(identifier):
-                logger.warning('ACE Music job %s has unproven nested executor evidence', identifier)
-                return False
     elif legacy is not None:
         # Legacy single-identity row: the role is proven only when one of the
         # expected receipt files carries exactly this identity.
@@ -1348,6 +1382,14 @@ async def _recover_worker(identifier: str) -> bool:
         if not terminated:
             logger.warning('ACE Music job %s worker %s could not be verified', identifier, identity.pid)
             return False
+    # Terminate verified owned clients/services FIRST: the nested executor
+    # group's exit depends on the supervised service dying, so proving it
+    # before termination would wait out the deadline against a live service.
+    # This also covers a malformed DB envelope: the on-disk executor receipt
+    # is checked as evidence even when the envelope is incomplete.
+    if not await _prove_executor_exit(identifier):
+        logger.warning('ACE Music job %s has unproven nested executor evidence', identifier)
+        return False
     if not await _drain_receipt_files(identifier):
         return False
     # Everything proven: persist the cleared envelope, keeping no stale proof.
@@ -1375,9 +1417,18 @@ def _reconcile_publication(job: AceMusicJob, identifier: str) -> None:
         # generation and must not recreate the track.
         return
     if row['track_id'] is not None:
-        # A track is already attached: reconcile to done when the publication
-        # evidence confirms completed generation. Never insert again.
+        # A track is already attached: reconcile to done only when the
+        # publication evidence confirms completed generation AND the
+        # attached audio still exists with the validated checksum. Corrupted
+        # or missing attached audio is never a successful publication, and
+        # the track is never inserted again. An already-done job returned
+        # above: a deleted track is never recreated.
         if evidence is not None and evidence.validated and job.status != 'cancelled':
+            track = db.get_track(row['track_id'])
+            audio = Path(track['audio_path']) if track is not None else None
+            if (audio is None or audio.is_symlink() or not audio.is_file()
+                    or not evidence.sha256 or _compute_sha256(audio) != evidence.sha256):
+                raise AceMusicError('ace_music_save_failed', 502)
             job.status = 'done'
             job.error_code = None
             job.stage = 'finished'
